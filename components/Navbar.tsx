@@ -10,6 +10,7 @@ import {
   LogOut,
   UserCheck,
 } from "lucide-react";
+import { clearStudentLocalData } from "@/lib/clientUtils";
 
 interface StudentIdentity {
   studentId: string;
@@ -23,7 +24,7 @@ export default function Navbar() {
 
   const fetchStudentSession = useCallback(async () => {
     try {
-      const res = await fetch("/api/auth/student");
+      const res = await fetch("/api/auth/student", { cache: "no-store" });
       const data = await res.json();
       setStudent(data.authenticated ? data.student : null);
     } catch {
@@ -33,7 +34,7 @@ export default function Navbar() {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/auth/student")
+    fetch("/api/auth/student", { cache: "no-store" })
       .then((res) => res.json())
       .then((data) => {
         if (active) {
@@ -55,7 +56,12 @@ export default function Navbar() {
   }, [fetchStudentSession, pathname]);
 
   async function handleLogout() {
-    await fetch("/api/auth/student", { method: "DELETE" });
+    try {
+      await fetch("/api/auth/student", { method: "DELETE" });
+    } catch {
+      // Proceed with local cleanup even if offline
+    }
+    clearStudentLocalData();
     setStudent(null);
     window.dispatchEvent(new Event("dormDineStudentAuthChange"));
     if (pathname === "/reserve" || pathname === "/my-reservations") {
@@ -68,7 +74,7 @@ export default function Navbar() {
     ? "/my-reservations"
     : "/login?next=%2Fmy-reservations";
 
-  const navLinks = [
+  const studentLinks = [
     {
       id: "nav-reserve-link",
       href: reserveHref,
@@ -85,56 +91,34 @@ export default function Navbar() {
       icon: CalendarCheck,
       ariaLabel: "View my reservations",
     },
-    {
-      id: "nav-staff-link",
-      href: "/staff",
-      matchPath: "/staff",
-      label: "Staff Panel",
-      icon: ShieldCheck,
-      ariaLabel: "Open staff panel",
-    },
   ];
+
+  const isStaffActive = pathname === "/staff";
 
   return (
     <header
       style={{
-        background: "rgba(255,255,255,0.04)",
+        background: "rgba(15, 12, 41, 0.78)",
         backdropFilter: "blur(20px)",
         WebkitBackdropFilter: "blur(20px)",
-        borderBottom: "1px solid rgba(255,255,255,0.1)",
+        borderBottom: "1px solid rgba(255,255,255,0.12)",
         position: "sticky",
         top: 0,
         zIndex: 50,
       }}
       role="banner"
     >
-      <div
-        style={{
-          maxWidth: 1100,
-          margin: "0 auto",
-          padding: "0 1.25rem",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          height: "4rem",
-          gap: "0.75rem",
-        }}
-      >
-        {/* Logo */}
+      <div className="max-w-[1100px] mx-auto px-3 sm:px-5 py-2 flex items-center justify-between gap-2 min-h-[60px]">
+        {/* Brand */}
         <Link
           href="/"
           aria-label="DormDine – go to home"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "0.625rem",
-            textDecoration: "none",
-          }}
+          className="flex items-center gap-2 no-underline shrink-0 min-h-[44px]"
         >
           <div
             style={{
-              width: 36,
-              height: 36,
+              width: 34,
+              height: 34,
               borderRadius: "0.75rem",
               background: "linear-gradient(135deg, #6366f1, #4f46e5)",
               display: "flex",
@@ -144,116 +128,115 @@ export default function Navbar() {
               flexShrink: 0,
             }}
           >
-            <UtensilsCrossed size={18} color="white" />
+            <UtensilsCrossed size={17} color="white" />
           </div>
           <span
-            style={{
-              fontWeight: 800,
-              fontSize: "1.125rem",
-              color: "white",
-              letterSpacing: "-0.02em",
-              whiteSpace: "nowrap",
-            }}
+            className="hidden min-[360px]:inline font-extrabold text-base sm:text-lg text-white tracking-tight whitespace-nowrap"
           >
             DormDine
           </span>
         </Link>
 
-        {/* Navigation */}
+        {/* Navigation: Student section clearly separated from Staff section */}
         <nav
           aria-label="Main navigation"
-          style={{ display: "flex", alignItems: "center", gap: "0.25rem" }}
+          className="flex items-center gap-1 sm:gap-2 min-w-0"
         >
-          {navLinks.map(({ id, href, matchPath, label, icon: Icon, ariaLabel }) => {
-            const active =
-              pathname === matchPath ||
-              (matchPath === "/" && pathname === "/reserve");
-            return (
-              <Link
-                key={id}
-                id={id}
-                href={href}
-                aria-label={ariaLabel}
-                aria-current={active ? "page" : undefined}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "0.4rem",
-                  padding: "0.45rem 0.8rem",
-                  borderRadius: "0.625rem",
-                  fontSize: "0.875rem",
-                  fontWeight: active ? 600 : 500,
-                  textDecoration: "none",
-                  color: active ? "white" : "rgba(255,255,255,0.6)",
-                  background: active ? "rgba(99,102,241,0.25)" : "transparent",
-                  border: active
-                    ? "1px solid rgba(99,102,241,0.4)"
-                    : "1px solid transparent",
-                  transition: "all 0.2s ease",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                <Icon size={15} />
-                <span style={{ display: "none" }} className="sm:inline-block">
-                  {label}
-                </span>
-              </Link>
-            );
-          })}
+          {/* Student Navigation Group */}
+          <div
+            role="group"
+            aria-label="Student navigation"
+            className="flex items-center gap-1"
+          >
+            {studentLinks.map(({ id, href, matchPath, label, icon: Icon, ariaLabel }) => {
+              const active =
+                pathname === matchPath ||
+                (matchPath === "/" && pathname === "/reserve");
+              return (
+                <Link
+                  key={id}
+                  id={id}
+                  href={href}
+                  aria-label={ariaLabel}
+                  aria-current={active ? "page" : undefined}
+                  title={label}
+                  className="touch-target inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-sm whitespace-nowrap transition-all no-underline"
+                  style={{
+                    fontWeight: active ? 700 : 500,
+                    color: active ? "#ffffff" : "rgba(226,232,240,0.85)",
+                    background: active ? "rgba(99,102,241,0.3)" : "rgba(255,255,255,0.04)",
+                    border: active
+                      ? "1px solid rgba(129,140,248,0.6)"
+                      : "1px solid rgba(255,255,255,0.08)",
+                  }}
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="hidden md:inline">{label}</span>
+                </Link>
+              );
+            })}
+          </div>
 
+          {/* Visual Separator between Student and Staff sections */}
+          <span
+            aria-hidden="true"
+            className="h-6 w-px bg-white/20 mx-0.5 sm:mx-1 shrink-0"
+          />
+
+          {/* Staff Navigation Link (distinct visual styling) */}
+          <Link
+            id="nav-staff-link"
+            href="/staff"
+            aria-label="Open staff panel"
+            aria-current={isStaffActive ? "page" : undefined}
+            title="Staff Panel"
+            className="touch-target inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-sm whitespace-nowrap transition-all no-underline"
+            style={{
+              fontWeight: isStaffActive ? 700 : 600,
+              color: isStaffActive ? "#fef3c7" : "#fde68a",
+              background: isStaffActive
+                ? "rgba(245,158,11,0.28)"
+                : "rgba(245,158,11,0.12)",
+              border: isStaffActive
+                ? "1px solid rgba(251,191,36,0.65)"
+                : "1px solid rgba(251,191,36,0.32)",
+            }}
+          >
+            <ShieldCheck size={16} aria-hidden="true" />
+            <span className="hidden md:inline">Staff Panel</span>
+          </Link>
+
+          {/* Desktop Student Account Area / Sign In */}
           {student ? (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "0.35rem",
-                marginLeft: "0.35rem",
-              }}
-            >
-              <span
+            <div className="hidden sm:flex items-center gap-1.5 ml-1">
+              <div
                 data-testid="navbar-student-badge"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold max-w-[230px]"
                 style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "0.35rem",
-                  padding: "0.35rem 0.65rem",
-                  borderRadius: "9999px",
-                  background: "rgba(16,185,129,0.14)",
-                  border: "1px solid rgba(16,185,129,0.3)",
-                  color: "#6ee7b7",
-                  fontSize: "0.75rem",
-                  fontWeight: 600,
-                  whiteSpace: "nowrap",
+                  background: "rgba(16,185,129,0.18)",
+                  border: "1px solid rgba(52,211,153,0.4)",
+                  color: "#a7f3d0",
                 }}
               >
-                <UserCheck size={13} />
-                <span>{student.studentId}</span>
-              </span>
+                <UserCheck size={14} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">{student.studentName}</span>
+                <span className="opacity-75 font-mono shrink-0">· {student.studentId}</span>
+              </div>
               <button
                 type="button"
                 id="student-logout-btn"
                 onClick={handleLogout}
                 title="Sign out"
                 aria-label="Sign out"
+                className="touch-target inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap"
                 style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "0.3rem",
-                  padding: "0.4rem 0.65rem",
-                  borderRadius: "0.625rem",
-                  background: "rgba(255,255,255,0.06)",
-                  border: "1px solid rgba(255,255,255,0.12)",
-                  color: "rgba(255,255,255,0.7)",
-                  fontSize: "0.8rem",
-                  fontWeight: 500,
-                  cursor: "pointer",
-                  whiteSpace: "nowrap",
+                  background: "rgba(255,255,255,0.08)",
+                  border: "1px solid rgba(255,255,255,0.18)",
+                  color: "#f1f5f9",
                 }}
               >
-                <LogOut size={14} />
-                <span style={{ display: "none" }} className="sm:inline-block">
-                  Sign Out
-                </span>
+                <LogOut size={15} aria-hidden="true" />
+                <span className="hidden lg:inline">Sign Out</span>
               </button>
             </div>
           ) : (
@@ -261,28 +244,55 @@ export default function Navbar() {
               id="nav-login-link"
               href="/login"
               aria-label="Student sign in"
+              className="touch-target inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-sm font-semibold no-underline whitespace-nowrap"
               style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "0.4rem",
-                padding: "0.45rem 0.85rem",
-                marginLeft: "0.35rem",
-                borderRadius: "0.625rem",
-                fontSize: "0.875rem",
-                fontWeight: 600,
-                textDecoration: "none",
-                color: "#c7d2fe",
-                background: "rgba(99,102,241,0.18)",
-                border: "1px solid rgba(99,102,241,0.35)",
-                whiteSpace: "nowrap",
+                color: "#e0e7ff",
+                background: "rgba(99,102,241,0.28)",
+                border: "1px solid rgba(129,140,248,0.5)",
               }}
             >
-              <LogIn size={14} />
-              <span>Sign In</span>
+              <LogIn size={15} aria-hidden="true" />
+              <span className="hidden sm:inline">Sign In</span>
             </Link>
           )}
         </nav>
       </div>
+
+      {/* Compact Mobile Student Account Bar (<640px): shows student name + ID + 44x44 Sign Out with zero overflow */}
+      {student && (
+        <div
+          data-testid="mobile-student-account-bar"
+          className="sm:hidden border-t border-white/10 px-3 py-1.5 flex items-center justify-between gap-2"
+          style={{ background: "rgba(16,185,129,0.08)" }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <UserCheck size={15} color="#6ee7b7" className="shrink-0" aria-hidden="true" />
+            <div className="min-w-0 leading-tight">
+              <p className="text-xs font-semibold text-white truncate m-0">
+                {student.studentName}
+              </p>
+              <p className="text-[11px] font-mono text-emerald-200 m-0">
+                {student.studentId}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            id="mobile-student-logout-btn"
+            onClick={handleLogout}
+            aria-label="Sign out"
+            className="touch-target inline-flex items-center justify-center gap-1 px-3 rounded-lg text-xs font-semibold cursor-pointer shrink-0"
+            style={{
+              background: "rgba(255,255,255,0.08)",
+              border: "1px solid rgba(255,255,255,0.2)",
+              color: "#f8fafc",
+            }}
+          >
+            <LogOut size={14} aria-hidden="true" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      )}
     </header>
   );
 }

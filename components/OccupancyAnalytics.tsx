@@ -228,16 +228,16 @@ export default function OccupancyAnalytics({ slots, reservations }: OccupancyAna
 
       {/* Slot-by-Slot Occupancy Distribution Chart */}
       <div className="glass" style={{ padding: "1.5rem", borderRadius: "1.25rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.25rem" }}>
           <div>
             <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700, color: "white" }}>
               Real-Time Slot Occupancy Distribution
             </h3>
-            <p style={{ margin: "0.25rem 0 0", fontSize: "0.8125rem", color: "rgba(255,255,255,0.45)" }}>
+            <p style={{ margin: "0.25rem 0 0", fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
               Live seat allocation per service window
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", fontSize: "0.75rem" }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.65rem", fontSize: "0.75rem" }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", color: "rgba(255,255,255,0.6)" }}>
               <span style={{ width: 8, height: 8, borderRadius: 2, background: "#34d399" }} /> &lt;50%
             </span>

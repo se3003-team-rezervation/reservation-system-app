@@ -5,6 +5,8 @@ import Navbar from "@/components/Navbar";
 import SlotOccupancyBar from "@/components/SlotOccupancyBar";
 import dynamic from "next/dynamic";
 import { TimeSlot, Reservation, Meal } from "@/lib/types";
+import { getIstanbulToday, getEffectiveReservationStatus } from "@/lib/time";
+import { parseApiResponse } from "@/lib/clientUtils";
 import {
   Camera,
   Search,
@@ -30,20 +32,23 @@ import {
   Download,
   Printer,
   FileSpreadsheet,
+  UtensilsCrossed,
 } from "lucide-react";
 import { soundFeedback } from "@/lib/audio";
 import OccupancyAnalytics from "@/components/OccupancyAnalytics";
+import StaffMenuManager from "@/components/StaffMenuManager";
 
 const QRScanner = dynamic(() => import("@/components/QRScanner"), {
   ssr: false,
   loading: () => (
-    <div style={{ textAlign: "center", padding: "2rem", color: "rgba(255,255,255,0.4)" }}>
+    <div style={{ textAlign: "center", padding: "2rem", color: "var(--text-secondary)" }}>
       Loading scanner…
     </div>
   ),
 });
 
 type CheckResult = { success: boolean; message: string; reservation?: Reservation };
+type StaffTab = "overview" | "analytics" | "checkin" | "slots" | "menu";
 
 const MEAL_LABEL: Record<string, string> = {
   breakfast: "☕ Breakfast",
@@ -51,9 +56,12 @@ const MEAL_LABEL: Record<string, string> = {
   dinner: "🌙 Dinner",
 };
 
+const SHOW_DEV_PIN_HINT = process.env.NODE_ENV !== "production";
+
 export default function StaffPage() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [clientNow, setClientNow] = useState<Date | null>(null);
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
@@ -64,7 +72,8 @@ export default function StaffPage() {
   const [manualCode, setManualCode] = useState("");
   const [checkResult, setCheckResult] = useState<CheckResult | null>(null);
   const [loadingSlots, setLoadingSlots] = useState(true);
-  const [activeTab, setActiveTab] = useState<"overview" | "analytics" | "checkin" | "slots">("overview");
+  const [dataError, setDataError] = useState("");
+  const [activeTab, setActiveTab] = useState<StaffTab>("overview");
   const [processing, setProcessing] = useState(false);
   const soundEnabled = useSyncExternalStore(
     soundFeedback.subscribe,
@@ -80,9 +89,9 @@ export default function StaffPage() {
     }
   };
 
-  // Check initial staff auth state
+  // Check initial staff auth state and capture client clock outside prerender
   useEffect(() => {
-    fetch("/api/auth/staff")
+    fetch("/api/auth/staff", { cache: "no-store" })
       .then((r) => r.json())
       .then((d) => {
         setIsAuthenticated(Boolean(d.authenticated));
@@ -91,6 +100,7 @@ export default function StaffPage() {
         setIsAuthenticated(false);
       })
       .finally(() => {
+        setClientNow(new Date());
         setCheckingAuth(false);
       });
   }, []);
@@ -109,25 +119,32 @@ export default function StaffPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pin: pinInput.trim() }),
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const parsed = await parseApiResponse<{ success?: boolean }>(
+        res,
+        "Incorrect PIN. Access denied."
+      );
+      if (parsed.ok && parsed.data?.success) {
         setIsAuthenticated(true);
         setPinInput("");
         soundFeedback.playSuccess();
       } else {
         soundFeedback.playFailure();
-        setPinError(data.error || "Incorrect PIN. Access denied.");
+        setPinError(parsed.error || "Incorrect PIN. Access denied.");
       }
     } catch {
       soundFeedback.playFailure();
-      setPinError("Authentication network error.");
+      setPinError("Unable to connect to the server. Please check your connection.");
     } finally {
       setAuthLoading(false);
     }
   }
 
   async function handleStaffLogout() {
-    await fetch("/api/auth/staff", { method: "DELETE" });
+    try {
+      await fetch("/api/auth/staff", { method: "DELETE" });
+    } catch {
+      // ignore network error on lock
+    }
     setIsAuthenticated(false);
     setPinInput("");
   }
@@ -151,51 +168,118 @@ export default function StaffPage() {
 
   const fetchData = useCallback(async () => {
     if (!isAuthenticated) return;
+    setDataError("");
     try {
       const [slotsRes, resRes] = await Promise.all([
-        fetch("/api/slots?all=true"),
-        fetch("/api/reservations"),
+        fetch("/api/slots?all=true", { cache: "no-store" }),
+        fetch("/api/reservations", { cache: "no-store" }),
       ]);
-      const slotsData = await slotsRes.json();
-      const resData = await resRes.json();
-      setSlots(slotsData);
-      setReservations(resData);
+      if (resRes.status === 401 || resRes.status === 403) {
+        setIsAuthenticated(false);
+        return;
+      }
+      const [slotsParsed, resParsed] = await Promise.all([
+        parseApiResponse<TimeSlot[]>(slotsRes, "Failed to load time slots"),
+        parseApiResponse<Reservation[]>(resRes, "Failed to load reservations"),
+      ]);
+      if (slotsParsed.ok && Array.isArray(slotsParsed.data)) {
+        setSlots(slotsParsed.data);
+      } else if (slotsParsed.error) {
+        setDataError(slotsParsed.error);
+      }
+      if (resParsed.ok && Array.isArray(resParsed.data)) {
+        setReservations(resParsed.data);
+      } else if (resParsed.error) {
+        setDataError(resParsed.error);
+      }
+    } catch {
+      setDataError("Unable to reach the server. Please check your connection and refresh.");
     } finally {
       setLoadingSlots(false);
     }
   }, [isAuthenticated]);
 
   useEffect(() => {
-    if (isAuthenticated) {
-      fetchData();
-    }
-  }, [isAuthenticated, fetchData]);
+    if (!isAuthenticated) return;
+    let active = true;
+    Promise.all([
+      fetch("/api/slots?all=true", { cache: "no-store" }),
+      fetch("/api/reservations", { cache: "no-store" }),
+    ])
+      .then(async ([slotsRes, resRes]) => {
+        if (!active) return;
+        if (resRes.status === 401 || resRes.status === 403) {
+          setIsAuthenticated(false);
+          return;
+        }
+        const [slotsParsed, resParsed] = await Promise.all([
+          parseApiResponse<TimeSlot[]>(slotsRes, "Failed to load time slots"),
+          parseApiResponse<Reservation[]>(resRes, "Failed to load reservations"),
+        ]);
+        if (!active) return;
+        if (slotsParsed.ok && Array.isArray(slotsParsed.data)) {
+          setSlots(slotsParsed.data);
+        } else if (slotsParsed.error) {
+          setDataError(slotsParsed.error);
+        }
+        if (resParsed.ok && Array.isArray(resParsed.data)) {
+          setReservations(resParsed.data);
+        } else if (resParsed.error) {
+          setDataError(resParsed.error);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setDataError("Unable to reach the server. Please check your connection and refresh.");
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingSlots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated]);
 
   const handleRefresh = () => {
     setLoadingSlots(true);
-    fetchData();
+    void fetchData();
   };
 
   async function handleCheckIn(reservationId: string) {
     setProcessing(true);
     try {
-      const res = await fetch(`/api/reservations/${reservationId}`, {
+      const res = await fetch(`/api/reservations/${encodeURIComponent(reservationId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: "checked-in" }),
       });
-      const data = await res.json();
-      if (res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        setIsAuthenticated(false);
+        return;
+      }
+      const parsed = await parseApiResponse<Reservation>(res, "Check-in failed.");
+      if (parsed.ok && parsed.data) {
         soundFeedback.playSuccess();
-        setCheckResult({ success: true, message: `Welcome, ${data.studentName}! (${data.studentId})`, reservation: data });
-        fetchData();
+        setCheckResult({
+          success: true,
+          message: `Welcome, ${parsed.data.studentName}! (${parsed.data.studentId})`,
+          reservation: parsed.data,
+        });
+        void fetchData();
       } else {
         soundFeedback.playFailure();
-        setCheckResult({ success: false, message: data.error || "Check-in failed." });
+        setCheckResult({
+          success: false,
+          message: parsed.error || "Check-in failed.",
+        });
       }
     } catch {
       soundFeedback.playFailure();
-      setCheckResult({ success: false, message: "Network error." });
+      setCheckResult({
+        success: false,
+        message: "Unable to connect to the server. Please try again.",
+      });
     } finally {
       setProcessing(false);
     }
@@ -205,14 +289,15 @@ export default function StaffPage() {
     setScanning(false);
     try {
       const parsed = JSON.parse(raw);
-      if (parsed.id) handleCheckIn(parsed.id);
-      else {
+      if (parsed.id) {
+        void handleCheckIn(String(parsed.id));
+      } else {
         soundFeedback.playFailure();
         setCheckResult({ success: false, message: "Invalid QR code format." });
       }
     } catch {
-      // Maybe raw is just the ID
-      handleCheckIn(raw.trim());
+      // Raw reservation code fallback
+      void handleCheckIn(raw.trim());
     }
   }
 
@@ -228,7 +313,7 @@ export default function StaffPage() {
       setCheckResult({ success: false, message: "Reservation code must be at least 3 characters." });
       return;
     }
-    handleCheckIn(code);
+    void handleCheckIn(code);
     setManualCode("");
   }
 
@@ -250,9 +335,9 @@ export default function StaffPage() {
           capacity: Number(newCapacity),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setSlotFeedback({ text: data.error || "Failed to create slot", error: true });
+      const parsed = await parseApiResponse<TimeSlot>(res, "Failed to create slot");
+      if (!parsed.ok) {
+        setSlotFeedback({ text: parsed.error || "Failed to create slot.", error: true });
       } else {
         setSlotFeedback({ text: `Slot created successfully for ${MEAL_LABEL[newMeal]}!`, error: false });
         setNewStart("");
@@ -260,7 +345,7 @@ export default function StaffPage() {
         await fetchData();
       }
     } catch {
-      setSlotFeedback({ text: "Network error creating slot", error: true });
+      setSlotFeedback({ text: "Unable to connect to the server while creating slot.", error: true });
     } finally {
       setSlotActionLoading(false);
     }
@@ -269,17 +354,20 @@ export default function StaffPage() {
   async function handleToggleDisable(slotId: string, currentDisabled?: boolean) {
     setSlotActionLoading(true);
     try {
-      const res = await fetch(`/api/slots/${slotId}`, {
+      const res = await fetch(`/api/slots/${encodeURIComponent(slotId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ disabled: !currentDisabled }),
       });
-      if (res.ok) {
+      const parsed = await parseApiResponse<TimeSlot>(res, "Failed to update slot status");
+      if (parsed.ok) {
         setSlotFeedback({ text: `Slot status updated (${!currentDisabled ? "Disabled" : "Enabled"}).`, error: false });
         await fetchData();
+      } else {
+        setSlotFeedback({ text: parsed.error || "Failed to update slot status.", error: true });
       }
     } catch {
-      setSlotFeedback({ text: "Failed to update slot status", error: true });
+      setSlotFeedback({ text: "Unable to connect to the server while updating slot.", error: true });
     } finally {
       setSlotActionLoading(false);
     }
@@ -288,46 +376,68 @@ export default function StaffPage() {
   async function handleUpdateCapacity(slotId: string, newCap: number) {
     if (newCap <= 0) return;
     try {
-      const res = await fetch(`/api/slots/${slotId}`, {
+      const res = await fetch(`/api/slots/${encodeURIComponent(slotId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ capacity: newCap }),
       });
-      if (res.ok) {
+      const parsed = await parseApiResponse<TimeSlot>(res, "Failed to update slot capacity");
+      if (parsed.ok) {
         await fetchData();
+      } else if (parsed.error) {
+        setSlotFeedback({ text: parsed.error, error: true });
       }
     } catch {
-      // silent
+      setSlotFeedback({ text: "Unable to connect to the server while updating capacity.", error: true });
     }
   }
 
   async function handleDeleteSlot(slotId: string) {
     if (!confirm("Are you sure you want to delete this time slot?")) return;
     try {
-      const res = await fetch(`/api/slots/${slotId}`, { method: "DELETE" });
-      if (res.ok) {
+      const res = await fetch(`/api/slots/${encodeURIComponent(slotId)}`, { method: "DELETE" });
+      const parsed = await parseApiResponse<{ success?: boolean }>(res, "Failed to delete slot");
+      if (parsed.ok) {
         setSlotFeedback({ text: "Slot deleted successfully.", error: false });
         await fetchData();
+      } else {
+        setSlotFeedback({ text: parsed.error || "Failed to delete slot.", error: true });
       }
     } catch {
-      setSlotFeedback({ text: "Failed to delete slot", error: true });
+      setSlotFeedback({ text: "Unable to connect to the server while deleting slot.", error: true });
     }
   }
 
-  const activeCount = reservations.filter((r) => r.status === "active").length;
-  const checkedInCount = reservations.filter((r) => r.status === "checked-in").length;
+  // Clear date scope (Europe/Istanbul) and data source separation
+  const todayIstanbul = clientNow ? getIstanbulToday(clientNow) : "";
+  const todaysReservations = todayIstanbul
+    ? reservations.filter((r) => r.date === todayIstanbul)
+    : [];
+  const activeTodayCount = clientNow
+    ? todaysReservations.filter(
+        (r) => getEffectiveReservationStatus(r, clientNow) === "active"
+      ).length
+    : 0;
+  const checkedInTodayCount = todaysReservations.filter(
+    (r) => r.status === "checked-in"
+  ).length;
   const totalBooked = slots.reduce((s, slot) => s + slot.booked, 0);
+  const totalCapacity = slots.reduce((s, slot) => s + slot.capacity, 0);
 
-  const tabStyle = (tab: "overview" | "analytics" | "checkin" | "slots") => ({
-    padding: "0.5rem 1.25rem",
+  const tabStyle = (tab: StaffTab) => ({
+    padding: "0.55rem 1.05rem",
     borderRadius: "0.625rem",
-    fontWeight: 600,
+    fontWeight: activeTab === tab ? 700 : 500,
     fontSize: "0.875rem",
     cursor: "pointer",
-    border: activeTab === tab ? "1px solid rgba(99,102,241,0.45)" : "1px solid transparent",
-    background: activeTab === tab ? "rgba(99,102,241,0.22)" : "transparent",
-    color: activeTab === tab ? "white" : "rgba(255,255,255,0.5)",
+    border: activeTab === tab ? "1px solid rgba(129,140,248,0.6)" : "1px solid rgba(255,255,255,0.1)",
+    borderBottom: activeTab === tab ? "2px solid #818cf8" : "1px solid rgba(255,255,255,0.1)",
+    background: activeTab === tab ? "rgba(99,102,241,0.26)" : "rgba(255,255,255,0.04)",
+    color: activeTab === tab ? "#ffffff" : "rgba(226,232,240,0.82)",
     transition: "all 0.2s ease",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.4rem",
   });
 
   if (checkingAuth) {
@@ -345,56 +455,37 @@ export default function StaffPage() {
     return (
       <div style={{ minHeight: "100dvh", display: "flex", flexDirection: "column" }}>
         <Navbar />
-        <main
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "2rem 1.25rem 4rem",
-          }}
-        >
+        <main className="flex-1 flex items-center justify-center px-3.5 sm:px-5 py-8">
           <div
-            className="glass animate-fade-up"
-            style={{
-              maxWidth: 420,
-              width: "100%",
-              padding: "2.5rem 2rem",
-              borderRadius: "1.5rem",
-              textAlign: "center",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              gap: "1.25rem",
-              boxShadow: "0 20px 40px rgba(0,0,0,0.4)",
-            }}
+            className="glass animate-fade-up w-full max-w-[420px] p-6 sm:p-8 rounded-3xl text-center flex flex-col items-center gap-5"
+            style={{ boxShadow: "0 20px 40px rgba(0,0,0,0.4)" }}
           >
             <div
               style={{
-                width: 64,
-                height: 64,
+                width: 62,
+                height: 62,
                 borderRadius: "1.25rem",
-                background: "linear-gradient(135deg, rgba(99,102,241,0.25), rgba(79,70,229,0.45))",
-                border: "1px solid rgba(99,102,241,0.4)",
+                background: "linear-gradient(135deg, rgba(245,158,11,0.28), rgba(217,119,6,0.45))",
+                border: "1px solid rgba(251,191,36,0.5)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                boxShadow: "0 8px 24px rgba(99,102,241,0.3)",
+                boxShadow: "0 8px 24px rgba(245,158,11,0.22)",
               }}
             >
-              <Lock size={30} color="#a5b4fc" />
+              <Lock size={28} color="#fde68a" aria-hidden="true" />
             </div>
 
             <div>
-              <h1 style={{ fontWeight: 800, fontSize: "1.5rem", color: "white", margin: 0, letterSpacing: "-0.02em" }}>
+              <h1 className="font-extrabold text-2xl text-white m-0 tracking-tight">
                 Staff Access
               </h1>
-              <p style={{ color: "rgba(255,255,255,0.55)", fontSize: "0.875rem", marginTop: "0.5rem", lineHeight: 1.5 }}>
-                Enter your staff authorization PIN to manage student check-ins and meal capacities.
+              <p className="text-sm mt-2 mb-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                Enter your staff authorization PIN to manage student check-ins, menus, and meal capacities.
               </p>
             </div>
 
-            <form onSubmit={handlePinSubmit} style={{ width: "100%", display: "flex", flexDirection: "column", gap: "1rem" }}>
+            <form onSubmit={handlePinSubmit} className="w-full flex flex-col gap-4">
               <div>
                 <input
                   id="staff-pin-input"
@@ -403,74 +494,62 @@ export default function StaffPage() {
                   placeholder="Enter Staff PIN"
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value)}
-                  maxLength={10}
+                  maxLength={20}
                   autoFocus
                   style={{
                     width: "100%",
                     padding: "0.875rem 1rem",
                     borderRadius: "0.875rem",
-                    background: "rgba(255,255,255,0.07)",
-                    border: pinError ? "1px solid rgba(244,63,94,0.5)" : "1px solid rgba(255,255,255,0.15)",
+                    background: "rgba(255,255,255,0.08)",
+                    border: pinError
+                      ? "1px solid rgba(251,113,133,0.7)"
+                      : "1px solid rgba(255,255,255,0.2)",
                     color: "white",
-                    fontSize: "1.25rem",
+                    fontSize: "1.2rem",
                     textAlign: "center",
-                    letterSpacing: "0.3em",
+                    letterSpacing: "0.25em",
                     fontFamily: "monospace",
                     outline: "none",
                     boxSizing: "border-box",
+                    minHeight: 48,
                   }}
                 />
                 {pinError && (
-                  <p style={{ color: "#fda4af", fontSize: "0.8125rem", marginTop: "0.5rem", fontWeight: 500 }}>
+                  <div role="alert" className="alert-error mt-3 text-left">
                     {pinError}
-                  </p>
+                  </div>
                 )}
               </div>
 
               <button
                 type="submit"
-                className="btn-primary"
+                className="btn-primary touch-target w-full justify-center"
                 id="staff-pin-submit-btn"
                 disabled={authLoading || !pinInput.trim()}
-                style={{ width: "100%", justifyContent: "center", padding: "0.875rem" }}
               >
                 {authLoading ? (
                   <Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} />
                 ) : (
                   <>
-                    <KeyRound size={16} />
+                    <KeyRound size={16} aria-hidden="true" />
                     <span>Unlock Staff Portal</span>
                   </>
                 )}
               </button>
             </form>
 
-            <div
-              style={{
-                width: "100%",
-                paddingTop: "0.75rem",
-                borderTop: "1px solid rgba(255,255,255,0.08)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "0.75rem",
-              }}
-            >
-              <p style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.75rem", margin: 0 }}>
-                Default development PIN: <code style={{ color: "#818cf8", fontWeight: 700 }}>1234</code>
-              </p>
+            <div className="w-full pt-3 border-t border-white/10 flex flex-col gap-2.5">
+              {SHOW_DEV_PIN_HINT && (
+                <p className="text-xs m-0" style={{ color: "var(--text-muted)" }}>
+                  Local development fallback PIN: <code className="text-indigo-200 font-bold">1234</code> (override via <code className="text-indigo-200">STAFF_PIN</code>)
+                </p>
+              )}
               <Link
                 href="/"
-                style={{
-                  color: "rgba(255,255,255,0.6)",
-                  fontSize: "0.8125rem",
-                  textDecoration: "none",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: "0.35rem",
-                }}
+                className="touch-target inline-flex items-center justify-center gap-1.5 text-sm no-underline font-medium"
+                style={{ color: "#e0e7ff" }}
               >
-                <ArrowLeft size={14} />
+                <ArrowLeft size={14} aria-hidden="true" />
                 <span>Return to Student Dining</span>
               </Link>
             </div>
@@ -491,160 +570,196 @@ export default function StaffPage() {
         />
       )}
 
-      <main
-        style={{
-          flex: 1,
-          maxWidth: 900,
-          margin: "0 auto",
-          width: "100%",
-          padding: "2rem 1.25rem 4rem",
-          display: "flex",
-          flexDirection: "column",
-          gap: "1.75rem",
-        }}
-      >
+      <main className="flex-1 max-w-[920px] mx-auto w-full px-3.5 sm:px-5 py-6 sm:py-8 pb-16 flex flex-col gap-6">
         {/* Header */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "1rem" }}>
+        <div className="flex items-start justify-between flex-wrap gap-3">
           <div>
-            <h1
-              style={{
-                fontWeight: 800,
-                fontSize: "1.75rem",
-                color: "white",
-                margin: 0,
-                letterSpacing: "-0.02em",
-              }}
-            >
+            <h1 className="font-extrabold text-2xl sm:text-3xl text-white m-0 tracking-tight">
               Staff Panel
             </h1>
-            <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.875rem", marginTop: "0.3rem" }}>
-              Monitor slots and check in students
+            <p className="text-sm mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
+              Monitor slots, manage daily menus, and check in students ({todayIstanbul} · Europe/Istanbul)
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "0.35rem",
-                padding: "0.35rem 0.75rem",
-                borderRadius: "9999px",
-                background: "rgba(16,185,129,0.15)",
-                border: "1px solid rgba(16,185,129,0.35)",
-                color: "#6ee7b7",
-                fontSize: "0.75rem",
-                fontWeight: 600,
-              }}
-            >
-              <ShieldCheck size={13} />
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="badge badge-active">
+              <ShieldCheck size={13} aria-hidden="true" />
               Staff Verified
             </span>
             <a
               href="/api/reports/export?type=attendance"
               download
-              className="btn-secondary"
+              className="btn-secondary touch-target px-3 py-2 text-xs sm:text-sm no-underline"
               id="export-attendance-btn"
               title="Download daily student attendance report as CSV"
-              style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", padding: "0.5rem 0.875rem", fontSize: "0.875rem", textDecoration: "none" }}
             >
-              <Download size={14} color="#34d399" />
+              <Download size={14} color="#34d399" aria-hidden="true" />
               <span>Attendance CSV</span>
             </a>
             <a
               href="/api/reports/export?type=slots"
               download
-              className="btn-secondary"
+              className="btn-secondary touch-target px-3 py-2 text-xs sm:text-sm no-underline"
               id="export-slots-btn"
               title="Download slot utilization and capacity report as CSV"
-              style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", padding: "0.5rem 0.875rem", fontSize: "0.875rem", textDecoration: "none" }}
             >
-              <FileSpreadsheet size={14} color="#818cf8" />
+              <FileSpreadsheet size={14} color="#a5b4fc" aria-hidden="true" />
               <span>Slots CSV</span>
             </a>
             <button
               type="button"
-              className="btn-secondary"
+              className="btn-secondary touch-target px-3 py-2 text-xs sm:text-sm"
               onClick={() => window.print()}
               id="print-report-btn"
               title="Print report or save as PDF"
-              style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", padding: "0.5rem 0.875rem", fontSize: "0.875rem" }}
             >
-              <Printer size={14} />
+              <Printer size={14} aria-hidden="true" />
               <span>PDF / Print</span>
             </button>
             <button
-              className="btn-secondary"
+              type="button"
+              className="btn-secondary touch-target px-3 py-2 text-xs sm:text-sm"
               onClick={handleStaffLogout}
               id="staff-logout-btn"
               title="Lock Staff Panel"
-              style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", padding: "0.5rem 0.875rem", fontSize: "0.875rem" }}
             >
-              <LogOut size={14} />
+              <LogOut size={14} aria-hidden="true" />
               <span>Lock</span>
             </button>
             <button
-              className="btn-secondary"
+              type="button"
+              className="btn-secondary touch-target px-3 py-2 text-xs sm:text-sm"
               onClick={handleRefresh}
               id="refresh-btn"
-              style={{ padding: "0.5rem 1rem", fontSize: "0.875rem" }}
             >
-              <RefreshCw size={14} />
-              Refresh
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* Stats cards */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "0.875rem" }}>
+        {dataError && (
+          <div role="alert" className="alert-error">
+            {dataError}
+          </div>
+        )}
+
+        {/* Stats cards with explicit date scope & data source */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
           {[
-            { label: "Total Booked", value: totalBooked, icon: Users, color: "#818cf8" },
-            { label: "Active", value: activeCount, icon: BarChart3, color: "#34d399" },
-            { label: "Checked In", value: checkedInCount, icon: CheckCircle2, color: "#6366f1" },
-          ].map(({ label, value, icon: Icon, color }) => (
+            {
+              id: "stat-slot-occupancy",
+              label: "Slot Occupancy (Booked)",
+              value: `${totalBooked} / ${totalCapacity}`,
+              source: "Slot counter · all configured meals",
+              icon: Users,
+              color: "#a5b4fc",
+            },
+            {
+              id: "stat-active-today",
+              label: "Active Today",
+              value: String(activeTodayCount),
+              source: `Live reservations · ${todayIstanbul}`,
+              icon: BarChart3,
+              color: "#6ee7b7",
+            },
+            {
+              id: "stat-checkedin-today",
+              label: "Checked In Today",
+              value: String(checkedInTodayCount),
+              source: `Verified entries · ${todayIstanbul}`,
+              icon: CheckCircle2,
+              color: "#818cf8",
+            },
+          ].map(({ id, label, value, source, icon: Icon, color }) => (
             <div
-              key={label}
+              key={id}
+              data-testid={id}
+              className="p-4 sm:p-5 rounded-2xl flex flex-col gap-1.5"
               style={{
-                padding: "1.25rem",
-                borderRadius: "1rem",
-                background: "rgba(255,255,255,0.06)",
-                border: "1px solid rgba(255,255,255,0.1)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "0.5rem",
+                background: "rgba(255,255,255,0.07)",
+                border: "1px solid rgba(255,255,255,0.14)",
               }}
             >
-              <Icon size={18} color={color} />
-              <p style={{ fontWeight: 800, fontSize: "1.75rem", color: "white", margin: 0, lineHeight: 1 }}>
+              <Icon size={18} color={color} aria-hidden="true" />
+              <p className="font-extrabold text-2xl text-white m-0 leading-tight">
                 {value}
               </p>
-              <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.8rem", margin: 0 }}>{label}</p>
+              <p className="text-sm font-semibold text-white m-0">{label}</p>
+              <p className="text-xs m-0" style={{ color: "var(--text-muted)" }}>
+                {source}
+              </p>
             </div>
           ))}
         </div>
 
-        {/* Tabs */}
-        <div style={{ display: "flex", gap: "0.375rem", flexWrap: "wrap" }}>
-          <button onClick={() => setActiveTab("overview")} style={tabStyle("overview")} id="tab-overview">
-            <BarChart3 size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
+        {/* Single-row horizontally scrollable Tabs */}
+        <div
+          role="tablist"
+          aria-label="Staff panel sections"
+          data-testid="staff-tabs-row"
+          className="tabs-scroll"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "overview"}
+            onClick={() => setActiveTab("overview")}
+            style={tabStyle("overview")}
+            id="tab-overview"
+          >
+            <BarChart3 size={14} aria-hidden="true" />
             Slot Overview
           </button>
-          <button onClick={() => setActiveTab("analytics")} style={tabStyle("analytics")} id="tab-analytics">
-            <TrendingUp size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "analytics"}
+            onClick={() => setActiveTab("analytics")}
+            style={tabStyle("analytics")}
+            id="tab-analytics"
+          >
+            <TrendingUp size={14} aria-hidden="true" />
             Occupancy Analytics
           </button>
-          <button onClick={() => setActiveTab("checkin")} style={tabStyle("checkin")} id="tab-checkin">
-            <Camera size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "checkin"}
+            onClick={() => setActiveTab("checkin")}
+            style={tabStyle("checkin")}
+            id="tab-checkin"
+          >
+            <Camera size={14} aria-hidden="true" />
             Check-in
           </button>
-          <button onClick={() => setActiveTab("slots")} style={tabStyle("slots")} id="tab-slots">
-            <Sliders size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "slots"}
+            onClick={() => setActiveTab("slots")}
+            style={tabStyle("slots")}
+            id="tab-slots"
+          >
+            <Sliders size={14} aria-hidden="true" />
             Slot Management
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "menu"}
+            onClick={() => setActiveTab("menu")}
+            style={tabStyle("menu")}
+            id="tab-menu"
+          >
+            <UtensilsCrossed size={14} aria-hidden="true" />
+            Menu Management
           </button>
         </div>
 
         {/* Overview Tab */}
         {activeTab === "overview" && (
-          <div className="glass animate-fade-up" style={{ padding: "1.75rem" }}>
+          <div className="glass animate-fade-up p-4 sm:p-7">
             {loadingSlots ? (
               <div style={{ display: "flex", justifyContent: "center", padding: "2rem" }}>
                 <Loader2 size={28} color="#818cf8" style={{ animation: "spin 1s linear infinite" }} />
@@ -662,11 +777,11 @@ export default function StaffPage() {
 
         {/* Check-in Tab */}
         {activeTab === "checkin" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }} className="animate-fade-up">
+          <div className="flex flex-col gap-5 animate-fade-up">
             {/* QR Scan + Manual */}
-            <div className="glass" style={{ padding: "1.75rem", display: "flex", flexDirection: "column", gap: "1.25rem" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: 0 }}>
+            <div className="glass p-4 sm:p-7 flex flex-col gap-5">
+              <div className="flex justify-between items-center flex-wrap gap-2">
+                <h2 className="font-bold text-base text-white m-0">
                   Check-in Student
                 </h2>
                 <button
@@ -674,73 +789,68 @@ export default function StaffPage() {
                   onClick={toggleSound}
                   id="sound-toggle-btn"
                   title={soundEnabled ? "Audio alerts enabled (Click to mute)" : "Audio alerts muted (Click to enable)"}
+                  className="touch-target inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-semibold cursor-pointer"
                   style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.4rem",
-                    background: soundEnabled ? "rgba(99,102,241,0.2)" : "rgba(255,255,255,0.06)",
-                    border: `1px solid ${soundEnabled ? "rgba(99,102,241,0.4)" : "rgba(255,255,255,0.12)"}`,
-                    color: soundEnabled ? "#a5b4fc" : "rgba(255,255,255,0.45)",
-                    padding: "0.35rem 0.75rem",
-                    borderRadius: "0.625rem",
-                    fontSize: "0.75rem",
-                    fontWeight: 600,
-                    cursor: "pointer",
-                    transition: "all 0.15s ease",
+                    background: soundEnabled ? "rgba(99,102,241,0.24)" : "rgba(255,255,255,0.06)",
+                    border: `1px solid ${soundEnabled ? "rgba(129,140,248,0.5)" : "rgba(255,255,255,0.16)"}`,
+                    color: soundEnabled ? "#e0e7ff" : "var(--text-secondary)",
                   }}
                 >
-                  {soundEnabled ? <Volume2 size={14} color="#818cf8" /> : <VolumeX size={14} />}
+                  {soundEnabled ? <Volume2 size={14} color="#a5b4fc" /> : <VolumeX size={14} />}
                   <span>{soundEnabled ? "Audio On" : "Audio Muted"}</span>
                 </button>
               </div>
 
               {/* Scan button */}
               <button
-                className="btn-primary"
+                type="button"
+                className="btn-primary touch-target w-full sm:w-auto sm:self-start justify-center"
                 onClick={() => { setCheckResult(null); setScanning(true); }}
                 id="open-scanner-btn"
-                style={{ alignSelf: "flex-start" }}
               >
-                <Camera size={16} />
+                <Camera size={16} aria-hidden="true" />
                 Scan QR Code
               </button>
 
-              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.1)" }} />
-                <span style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.8rem" }}>or enter manually</span>
-                <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.1)" }} />
+              <div className="flex items-center gap-3">
+                <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.14)" }} />
+                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  or enter manually
+                </span>
+                <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.14)" }} />
               </div>
 
               {/* Manual entry */}
-              <div style={{ display: "flex", gap: "0.75rem" }}>
+              <div className="flex flex-col sm:flex-row gap-3">
                 <input
                   id="manual-code-input"
                   type="text"
-                  placeholder="Enter 6-char code or ID (e.g. RES001)"
+                  placeholder="Enter reservation ID (e.g. RES001)"
                   value={manualCode}
                   onChange={(e) => setManualCode(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter") handleManualCheckIn(); }}
+                  className="flex-1 min-w-0 px-4 py-3 rounded-xl text-white text-sm sm:text-base font-mono tracking-wider outline-none"
                   style={{
-                    flex: 1,
-                    padding: "0.75rem 1rem",
-                    borderRadius: "0.875rem",
-                    background: "rgba(255,255,255,0.07)",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "white",
-                    fontSize: "0.9375rem",
-                    outline: "none",
-                    fontFamily: "monospace",
-                    letterSpacing: "0.05em",
+                    background: "rgba(255,255,255,0.08)",
+                    border: "1px solid rgba(255,255,255,0.2)",
+                    minHeight: 44,
                   }}
                 />
                 <button
-                  className="btn-primary"
+                  type="button"
+                  className="btn-primary touch-target justify-center px-5"
                   onClick={handleManualCheckIn}
                   disabled={!manualCode.trim() || processing}
                   id="manual-checkin-btn"
-                  style={{ padding: "0.75rem 1.25rem" }}
                 >
-                  {processing ? <Loader2 size={16} style={{ animation: "spin 1s linear infinite" }} /> : <Search size={16} />}
+                  {processing ? (
+                    <Loader2 size={16} style={{ animation: "spin 1s linear infinite" }} />
+                  ) : (
+                    <>
+                      <Search size={16} aria-hidden="true" />
+                      <span>Verify</span>
+                    </>
+                  )}
                 </button>
               </div>
 
@@ -748,153 +858,158 @@ export default function StaffPage() {
               {checkResult && (
                 <div
                   role="alert"
-                  className="animate-fade-up"
+                  className="animate-fade-up p-4 sm:p-5 rounded-2xl flex items-start justify-between gap-3"
                   style={{
-                    padding: "1.25rem",
-                    borderRadius: "1rem",
                     background: checkResult.success
-                      ? "rgba(16,185,129,0.18)"
-                      : "rgba(244,63,94,0.18)",
-                    border: `1px solid ${checkResult.success ? "rgba(16,185,129,0.45)" : "rgba(244,63,94,0.45)"}`,
-                    boxShadow: checkResult.success
-                      ? "0 0 24px rgba(16,185,129,0.2)"
-                      : "0 0 24px rgba(244,63,94,0.2)",
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    gap: "0.875rem",
+                      ? "rgba(16,185,129,0.22)"
+                      : "rgba(225,29,72,0.24)",
+                    border: `1px solid ${checkResult.success ? "rgba(52,211,153,0.6)" : "rgba(251,113,133,0.65)"}`,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: "0.875rem" }}>
+                  <div className="flex items-start gap-3 min-w-0">
                     {checkResult.success ? (
-                      <CheckCircle2 size={26} color="#10b981" style={{ flexShrink: 0, marginTop: "0.1rem" }} />
+                      <CheckCircle2 size={24} color="#34d399" className="shrink-0 mt-0.5" aria-hidden="true" />
                     ) : (
-                      <XCircle size={26} color="#f43f5e" style={{ flexShrink: 0, marginTop: "0.1rem" }} />
+                      <XCircle size={24} color="#fb7185" className="shrink-0 mt-0.5" aria-hidden="true" />
                     )}
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                        <p style={{ fontWeight: 800, color: "white", margin: 0, fontSize: "1.05rem" }}>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="font-extrabold text-white m-0 text-base">
                           {checkResult.success ? "Check-in Successful!" : "Check-in Failed"}
                         </p>
                         <span
-                          style={{
-                            fontSize: "0.7rem",
-                            fontWeight: 700,
-                            textTransform: "uppercase",
-                            padding: "0.15rem 0.5rem",
-                            borderRadius: "0.375rem",
-                            background: checkResult.success ? "rgba(16,185,129,0.3)" : "rgba(244,63,94,0.3)",
-                            color: checkResult.success ? "#6ee7b7" : "#fda4af",
-                          }}
+                          className={checkResult.success ? "badge badge-active" : "badge badge-full"}
                         >
                           {checkResult.success ? "CONFIRMED" : "REJECTED"}
                         </span>
                       </div>
-                      <p style={{ color: "rgba(255,255,255,0.75)", fontSize: "0.875rem", marginTop: "0.3rem" }}>
+                      <p className="text-sm mt-1.5 mb-0 text-slate-100 break-words">
                         {checkResult.message}
                       </p>
                       {checkResult.reservation && (
-                        <p style={{ color: "rgba(255,255,255,0.55)", fontSize: "0.8125rem", marginTop: "0.375rem" }}>
-                          {MEAL_LABEL[checkResult.reservation.meal]} ·{" "}
-                          {checkResult.reservation.startTime} – {checkResult.reservation.endTime} ·{" "}
-                          {checkResult.reservation.studentId}
-                        </p>
+                        <div className="text-xs mt-1.5 text-slate-200">
+                          <p className="m-0">
+                            {MEAL_LABEL[checkResult.reservation.meal]} ·{" "}
+                            {checkResult.reservation.startTime} – {checkResult.reservation.endTime} ·{" "}
+                            {checkResult.reservation.studentId}
+                          </p>
+                          {checkResult.reservation.menuItemName && (
+                            <p
+                              data-testid="checkin-result-dish"
+                              className="mt-1 mb-0 text-indigo-200 font-semibold"
+                            >
+                              Dish: {checkResult.reservation.menuItemName}
+                            </p>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
                   <button
+                    type="button"
                     onClick={() => setCheckResult(null)}
                     title="Dismiss alert"
+                    aria-label="Dismiss alert"
+                    className="touch-target inline-flex items-center justify-center rounded-lg cursor-pointer shrink-0"
                     style={{
                       background: "transparent",
                       border: "none",
-                      color: "rgba(255,255,255,0.5)",
-                      cursor: "pointer",
-                      padding: "0.25rem",
-                      borderRadius: "0.375rem",
-                      lineHeight: 0,
+                      color: "rgba(226,232,240,0.8)",
                     }}
                   >
-                    <X size={18} />
+                    <X size={18} aria-hidden="true" />
                   </button>
                 </div>
               )}
             </div>
 
             {/* Recent reservations list */}
-            <div className="glass" style={{ padding: "1.75rem" }}>
-              <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: "0 0 1rem" }}>
-                Recent Reservations
+            <div className="glass p-4 sm:p-7">
+              <h2 className="font-bold text-base text-white mt-0 mb-4">
+                Recent Reservations ({reservations.length})
               </h2>
               {reservations.length === 0 ? (
-                <p style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.875rem", textAlign: "center", padding: "1.5rem 0" }}>
+                <p className="text-sm text-center py-6 m-0" style={{ color: "var(--text-secondary)" }}>
                   No reservations yet
                 </p>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", maxHeight: 320, overflowY: "auto" }}>
-                  {[...reservations].reverse().map((res) => (
-                    <div
-                      key={res.id}
-                      data-testid={`staff-reservation-row-${res.id}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        padding: "0.75rem 1rem",
-                        borderRadius: "0.75rem",
-                        background: "rgba(255,255,255,0.04)",
-                        border: "1px solid rgba(255,255,255,0.07)",
-                      }}
-                    >
-                      <div>
-                        <p style={{ fontWeight: 600, color: "white", margin: 0, fontSize: "0.875rem" }}>
-                          {res.studentName}
-                          <span style={{ color: "rgba(255,255,255,0.4)", fontWeight: 400, marginLeft: "0.4rem", fontSize: "0.8rem" }}>
-                            ({res.studentId})
-                          </span>
-                        </p>
-                        <p style={{ color: "rgba(255,255,255,0.4)", fontSize: "0.78rem", margin: "0.15rem 0 0", fontFamily: "monospace" }}>
-                          {res.id} · {MEAL_LABEL[res.meal]} · {res.startTime}–{res.endTime}
-                        </p>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: "0.625rem" }}>
-                        <span
-                          className={
-                            res.status === "checked-in"
-                              ? "badge badge-checked"
-                              : res.status === "cancelled"
-                              ? "badge badge-full"
-                              : "badge badge-active"
-                          }
-                        >
-                          {res.status === "checked-in"
-                            ? "Checked In"
-                            : res.status === "cancelled"
-                            ? "Cancelled"
-                            : "Active"}
-                        </span>
-                        {res.status === "active" && (
-                          <button
-                            id={`checkin-btn-${res.id}`}
-                            onClick={() => handleCheckIn(res.id)}
-                            disabled={processing}
-                            style={{
-                              padding: "0.3rem 0.75rem",
-                              borderRadius: "0.5rem",
-                              background: "rgba(99,102,241,0.25)",
-                              border: "1px solid rgba(99,102,241,0.4)",
-                              color: "#a5b4fc",
-                              fontSize: "0.78rem",
-                              fontWeight: 600,
-                              cursor: processing ? "not-allowed" : "pointer",
-                            }}
+                <div className="flex flex-col gap-2.5 max-h-[360px] overflow-y-auto">
+                  {[...reservations].map((res) => {
+                    const effectiveStatus = clientNow
+                      ? getEffectiveReservationStatus(res, clientNow)
+                      : res.status;
+                    const badgeClass =
+                      effectiveStatus === "checked-in"
+                        ? "badge badge-checked"
+                        : effectiveStatus === "cancelled"
+                        ? "badge badge-full"
+                        : effectiveStatus === "expired"
+                        ? "badge badge-expired"
+                        : "badge badge-active";
+                    const badgeText =
+                      effectiveStatus === "checked-in"
+                        ? "Checked In"
+                        : effectiveStatus === "cancelled"
+                        ? "Cancelled"
+                        : effectiveStatus === "expired"
+                        ? "Expired"
+                        : "Active";
+
+                    return (
+                      <div
+                        key={res.id}
+                        data-testid={`staff-reservation-row-${res.id}`}
+                        className="flex items-center justify-between flex-wrap gap-3 px-4 py-3 rounded-xl"
+                        style={{
+                          background: "rgba(255,255,255,0.05)",
+                          border: "1px solid rgba(255,255,255,0.1)",
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-white m-0 text-sm">
+                            {res.studentName}
+                            <span
+                              className="font-normal ml-1.5 text-xs"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              ({res.studentId})
+                            </span>
+                          </p>
+                          <p
+                            className="text-xs mt-0.5 mb-0 font-mono"
+                            style={{ color: "var(--text-muted)" }}
                           >
-                            Check In
-                          </button>
-                        )}
+                            {res.id} · {MEAL_LABEL[res.meal]} · {res.startTime}–{res.endTime} · {res.date}
+                          </p>
+                          {res.menuItemName && (
+                            <p className="text-indigo-200 text-xs mt-1 mb-0 font-semibold">
+                              Dish: {res.menuItemName}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={badgeClass}>{badgeText}</span>
+                          {effectiveStatus === "active" && (
+                            <button
+                              type="button"
+                              id={`checkin-btn-${res.id}`}
+                              onClick={() => void handleCheckIn(res.id)}
+                              disabled={processing}
+                              className="touch-target px-3 rounded-xl text-xs font-semibold cursor-pointer"
+                              style={{
+                                background: "rgba(99,102,241,0.28)",
+                                border: "1px solid rgba(129,140,248,0.5)",
+                                color: "#e0e7ff",
+                                cursor: processing ? "not-allowed" : "pointer",
+                              }}
+                            >
+                              Check In
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -903,34 +1018,32 @@ export default function StaffPage() {
 
         {/* Slot Management Tab */}
         {activeTab === "slots" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }} className="animate-fade-up">
+          <div className="flex flex-col gap-6 animate-fade-up">
             {/* Create New Slot Card */}
-            <div className="glass" style={{ padding: "1.75rem" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.5rem" }}>
-                <Plus size={18} color="#818cf8" />
-                <h2 style={{ fontWeight: 700, fontSize: "1.125rem", color: "white", margin: 0 }}>
+            <div className="glass p-4 sm:p-7">
+              <div className="flex items-center gap-2 mb-1.5">
+                <Plus size={18} color="#a5b4fc" aria-hidden="true" />
+                <h2 className="font-bold text-lg text-white m-0">
                   Create New Time Slot
                 </h2>
               </div>
-              <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.85rem", margin: "0 0 1.25rem" }}>
+              <p className="text-sm mt-0 mb-5" style={{ color: "var(--text-secondary)" }}>
                 Add new dining slots dynamically without code changes.
               </p>
 
-              <form onSubmit={handleCreateSlot} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.875rem", alignItems: "end" }}>
+              <form onSubmit={handleCreateSlot} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 items-end">
                 <div>
-                  <label htmlFor="slot-meal-select" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>Meal</label>
+                  <label htmlFor="slot-meal-select" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
+                    Meal
+                  </label>
                   <select
                     id="slot-meal-select"
                     value={newMeal}
                     onChange={(e) => setNewMeal(e.target.value as Meal)}
+                    className="w-full px-3 py-2.5 rounded-xl text-white text-sm min-h-[44px]"
                     style={{
-                      width: "100%",
-                      padding: "0.6rem 0.75rem",
-                      borderRadius: "0.625rem",
                       background: "rgba(255,255,255,0.08)",
-                      border: "1px solid rgba(255,255,255,0.15)",
-                      color: "white",
-                      fontSize: "0.875rem",
+                      border: "1px solid rgba(255,255,255,0.2)",
                     }}
                   >
                     <option value="breakfast" style={{ background: "#1e1b4b" }}>Breakfast</option>
@@ -940,47 +1053,45 @@ export default function StaffPage() {
                 </div>
 
                 <div>
-                  <label htmlFor="slot-start-time" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>Start Time</label>
+                  <label htmlFor="slot-start-time" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
+                    Start Time
+                  </label>
                   <input
                     id="slot-start-time"
                     type="time"
                     value={newStart}
                     onChange={(e) => setNewStart(e.target.value)}
                     required
+                    className="w-full px-3 py-2.5 rounded-xl text-white text-sm min-h-[44px]"
                     style={{
-                      width: "100%",
-                      padding: "0.6rem 0.75rem",
-                      borderRadius: "0.625rem",
                       background: "rgba(255,255,255,0.08)",
-                      border: "1px solid rgba(255,255,255,0.15)",
-                      color: "white",
-                      fontSize: "0.875rem",
+                      border: "1px solid rgba(255,255,255,0.2)",
                     }}
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="slot-end-time" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>End Time</label>
+                  <label htmlFor="slot-end-time" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
+                    End Time
+                  </label>
                   <input
                     id="slot-end-time"
                     type="time"
                     value={newEnd}
                     onChange={(e) => setNewEnd(e.target.value)}
                     required
+                    className="w-full px-3 py-2.5 rounded-xl text-white text-sm min-h-[44px]"
                     style={{
-                      width: "100%",
-                      padding: "0.6rem 0.75rem",
-                      borderRadius: "0.625rem",
                       background: "rgba(255,255,255,0.08)",
-                      border: "1px solid rgba(255,255,255,0.15)",
-                      color: "white",
-                      fontSize: "0.875rem",
+                      border: "1px solid rgba(255,255,255,0.2)",
                     }}
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="slot-capacity" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>Capacity</label>
+                  <label htmlFor="slot-capacity" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
+                    Capacity
+                  </label>
                   <input
                     id="slot-capacity"
                     type="number"
@@ -989,14 +1100,10 @@ export default function StaffPage() {
                     value={newCapacity}
                     onChange={(e) => setNewCapacity(Number(e.target.value))}
                     required
+                    className="w-full px-3 py-2.5 rounded-xl text-white text-sm min-h-[44px]"
                     style={{
-                      width: "100%",
-                      padding: "0.6rem 0.75rem",
-                      borderRadius: "0.625rem",
                       background: "rgba(255,255,255,0.08)",
-                      border: "1px solid rgba(255,255,255,0.15)",
-                      color: "white",
-                      fontSize: "0.875rem",
+                      border: "1px solid rgba(255,255,255,0.2)",
                     }}
                   />
                 </div>
@@ -1004,149 +1111,125 @@ export default function StaffPage() {
                 <button
                   type="submit"
                   disabled={slotActionLoading}
-                  className="btn-primary"
+                  className="btn-primary touch-target w-full justify-center px-4 py-2.5 text-sm"
                   id="add-slot-submit-btn"
-                  style={{ padding: "0.6rem 1rem", fontSize: "0.875rem", height: "fit-content" }}
                 >
-                  <Plus size={15} />
+                  <Plus size={15} aria-hidden="true" />
                   Add Slot
                 </button>
               </form>
 
               {slotFeedback && (
-                <p
-                  style={{
-                    color: slotFeedback.error ? "#fda4af" : "#6ee7b7",
-                    fontSize: "0.8125rem",
-                    marginTop: "0.75rem",
-                    marginBottom: 0,
-                  }}
+                <div
+                  role="status"
+                  className={`mt-4 ${slotFeedback.error ? "alert-error" : "alert-success"}`}
                 >
                   {slotFeedback.text}
-                </p>
+                </div>
               )}
             </div>
 
             {/* Existing Slots List & Capacity Controls */}
-            <div className="glass" style={{ padding: "1.75rem" }}>
-              <h2 style={{ fontWeight: 700, fontSize: "1.125rem", color: "white", margin: "0 0 1rem" }}>
-                Current Slots & Capacity Controls
+            <div className="glass p-4 sm:p-7">
+              <h2 className="font-bold text-lg text-white mt-0 mb-4">
+                Current Slots &amp; Capacity Controls
               </h2>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+              <div className="flex flex-col gap-5">
                 {(["breakfast", "lunch", "dinner"] as Meal[]).map((mealKey) => {
                   const mealSlots = slots.filter((s) => s.meal === mealKey);
                   return (
                     <div key={mealKey}>
-                      <h3 style={{ fontSize: "0.9375rem", fontWeight: 700, color: "rgba(255,255,255,0.85)", marginBottom: "0.5rem" }}>
+                      <h3 className="text-sm font-bold text-slate-100 mt-0 mb-2">
                         {MEAL_LABEL[mealKey]} ({mealSlots.length} slots)
                       </h3>
 
                       {mealSlots.length === 0 ? (
-                        <p style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.8rem", margin: "0.25rem 0" }}>
+                        <p className="text-xs my-1" style={{ color: "var(--text-muted)" }}>
                           No slots configured for this meal.
                         </p>
                       ) : (
-                        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+                        <div className="flex flex-col gap-2">
                           {mealSlots.map((slot) => {
                             const isDisabled = Boolean(slot.disabled);
                             return (
                               <div
                                 key={slot.id}
+                                className="flex items-center justify-between flex-wrap gap-3 px-4 py-3 rounded-xl"
                                 style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  padding: "0.75rem 1rem",
-                                  borderRadius: "0.75rem",
-                                  background: isDisabled ? "rgba(244,63,94,0.06)" : "rgba(255,255,255,0.04)",
-                                  border: isDisabled ? "1px solid rgba(244,63,94,0.25)" : "1px solid rgba(255,255,255,0.08)",
-                                  flexWrap: "wrap",
-                                  gap: "0.75rem",
+                                  background: isDisabled ? "rgba(244,63,94,0.08)" : "rgba(255,255,255,0.05)",
+                                  border: isDisabled ? "1px solid rgba(251,113,133,0.35)" : "1px solid rgba(255,255,255,0.1)",
                                 }}
                               >
                                 <div>
-                                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                                    <span style={{ fontWeight: 700, fontSize: "0.9375rem", color: "white" }}>
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-bold text-sm text-white">
                                       {slot.startTime} – {slot.endTime}
                                     </span>
                                     <span className={isDisabled ? "badge badge-full" : "badge badge-active"}>
                                       {isDisabled ? "Disabled" : "Active"}
                                     </span>
                                   </div>
-                                  <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.8rem", margin: "0.2rem 0 0" }}>
+                                  <p className="text-xs mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
                                     {slot.booked} / {slot.capacity} booked &nbsp;·&nbsp; ID: {slot.id}
                                   </p>
                                 </div>
 
-                                <div style={{ display: "flex", alignItems: "center", gap: "0.625rem" }}>
-                                  {/* Capacity Adjusters */}
-                                  <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
-                                    <label htmlFor={`cap-${slot.id}`} style={{ fontSize: "0.75rem", color: "rgba(255,255,255,0.45)" }}>Cap:</label>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <div className="flex items-center gap-1.5">
+                                    <label htmlFor={`cap-${slot.id}`} className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                                      Cap:
+                                    </label>
                                     <input
                                       id={`cap-${slot.id}`}
                                       type="number"
                                       min="1"
                                       max="500"
                                       defaultValue={slot.capacity}
-                                      onBlur={(e) => handleUpdateCapacity(slot.id, Number(e.target.value))}
+                                      onBlur={(e) => void handleUpdateCapacity(slot.id, Number(e.target.value))}
                                       onKeyDown={(e) => {
                                         if (e.key === "Enter") {
                                           (e.target as HTMLInputElement).blur();
                                         }
                                       }}
+                                      className="w-16 px-2 py-2 rounded-lg text-white text-xs text-center min-h-[44px]"
                                       style={{
-                                        width: 55,
-                                        padding: "0.25rem 0.4rem",
-                                        borderRadius: "0.375rem",
                                         background: "rgba(255,255,255,0.08)",
-                                        border: "1px solid rgba(255,255,255,0.15)",
-                                        color: "white",
-                                        fontSize: "0.8125rem",
-                                        textAlign: "center",
+                                        border: "1px solid rgba(255,255,255,0.2)",
                                       }}
                                     />
                                   </div>
 
-                                  {/* Toggle Disable Button */}
                                   <button
+                                    type="button"
                                     id={`toggle-disable-${slot.id}`}
-                                    onClick={() => handleToggleDisable(slot.id, slot.disabled)}
+                                    onClick={() => void handleToggleDisable(slot.id, slot.disabled)}
                                     title={isDisabled ? "Enable slot" : "Disable slot"}
+                                    className="touch-target px-3 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                                     style={{
-                                      padding: "0.35rem 0.65rem",
-                                      borderRadius: "0.5rem",
-                                      background: isDisabled ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.15)",
-                                      border: isDisabled ? "1px solid rgba(16,185,129,0.3)" : "1px solid rgba(244,63,94,0.3)",
-                                      color: isDisabled ? "#6ee7b7" : "#fda4af",
-                                      fontSize: "0.75rem",
-                                      fontWeight: 600,
-                                      cursor: "pointer",
-                                      display: "flex",
-                                      alignItems: "center",
-                                      gap: "0.3rem",
+                                      background: isDisabled ? "rgba(16,185,129,0.22)" : "rgba(225,29,72,0.2)",
+                                      border: isDisabled ? "1px solid rgba(52,211,153,0.45)" : "1px solid rgba(251,113,133,0.45)",
+                                      color: isDisabled ? "#a7f3d0" : "#ffe4e6",
                                     }}
                                   >
-                                    <Power size={12} />
+                                    <Power size={13} aria-hidden="true" />
                                     {isDisabled ? "Enable" : "Disable"}
                                   </button>
 
-                                  {/* Delete Button */}
                                   <button
+                                    type="button"
                                     id={`delete-slot-${slot.id}`}
-                                    onClick={() => handleDeleteSlot(slot.id)}
+                                    onClick={() => void handleDeleteSlot(slot.id)}
                                     title="Delete slot"
+                                    aria-label="Delete slot"
+                                    className="touch-target inline-flex items-center justify-center rounded-xl cursor-pointer"
                                     style={{
-                                      padding: "0.35rem 0.5rem",
-                                      borderRadius: "0.5rem",
-                                      background: "rgba(255,255,255,0.06)",
-                                      border: "1px solid rgba(255,255,255,0.12)",
-                                      color: "rgba(255,255,255,0.5)",
-                                      fontSize: "0.75rem",
-                                      cursor: "pointer",
+                                      background: "rgba(255,255,255,0.08)",
+                                      border: "1px solid rgba(255,255,255,0.18)",
+                                      color: "var(--text-secondary)",
                                     }}
                                   >
-                                    <Trash2 size={13} />
+                                    <Trash2 size={14} aria-hidden="true" />
                                   </button>
                                 </div>
                               </div>
@@ -1161,6 +1244,9 @@ export default function StaffPage() {
             </div>
           </div>
         )}
+
+        {/* Menu Management Tab */}
+        {activeTab === "menu" && <StaffMenuManager defaultDate={todayIstanbul} />}
       </main>
     </div>
   );

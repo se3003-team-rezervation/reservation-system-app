@@ -6,11 +6,19 @@ export const STAFF_SESSION_COOKIE = "dormdine_staff_session";
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 const PASSWORD_SALT = "dormdine-student-auth-v1";
+const DEV_SESSION_SECRET = "dormdine-dev-session-secret-change-in-prod";
+const DEV_DEFAULT_STAFF_PIN = "1234";
 
 export interface StudentSession {
   role: "student";
   studentId: string;
   studentName: string;
+}
+
+export interface StaffSession {
+  role: "staff";
+  iat: number;
+  exp: number;
 }
 
 export interface AuthSession {
@@ -104,15 +112,82 @@ function getPredefinedStudentMap(): Map<string, PredefinedStudentRecord> {
   return merged;
 }
 
-function getSessionSecret(): string {
-  return process.env.SESSION_SECRET?.trim() || "dormdine-dev-session-secret-change-in-prod";
+export function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
 }
 
-function signPayload(encodedPayload: string): string {
+/**
+ * Validates that production deployments explicitly set a strong SESSION_SECRET
+ * rather than falling back to the development default.
+ */
+export function getSessionSecretError(): string | null {
+  const configured = process.env.SESSION_SECRET?.trim() || "";
+  if (isProductionRuntime()) {
+    if (!configured || configured === DEV_SESSION_SECRET || configured.length < 16) {
+      return "Server configuration error: SESSION_SECRET must be set to a strong non-default value (min 16 characters) in production.";
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates that production deployments explicitly set a non-default STAFF_PIN.
+ */
+export function getStaffPinConfigError(): string | null {
+  const configured = process.env.STAFF_PIN?.trim() || "";
+  if (isProductionRuntime()) {
+    if (!configured || configured === DEV_DEFAULT_STAFF_PIN) {
+      return "Server configuration error: STAFF_PIN must be set to a non-default value in production.";
+    }
+  }
+  return null;
+}
+
+export function getExpectedStaffPin(): string | null {
+  if (getStaffPinConfigError()) return null;
+  return process.env.STAFF_PIN?.trim() || DEV_DEFAULT_STAFF_PIN;
+}
+
+function getSessionSecret(): string | null {
+  if (getSessionSecretError()) return null;
+  return process.env.SESSION_SECRET?.trim() || DEV_SESSION_SECRET;
+}
+
+function signPayload(encodedPayload: string, secret: string): string {
   return crypto
-    .createHmac("sha256", getSessionSecret())
+    .createHmac("sha256", secret)
     .update(encodedPayload)
     .digest("base64url");
+}
+
+function verifySignedToken(token: string | undefined): Record<string, unknown> | null {
+  if (!token) return null;
+  const secret = getSessionSecret();
+  if (!secret) return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+
+  const [encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+
+  const expectedSig = signPayload(encoded, secret);
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (providedBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
+
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8")
+    ) as Record<string, unknown>;
+    if (typeof decoded.exp !== "number" || decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
 }
 
 export function authenticateStudent(
@@ -136,7 +211,20 @@ export function authenticateStudent(
   };
 }
 
+export function verifyStaffPin(pin: string): boolean {
+  const expected = getExpectedStaffPin();
+  if (!expected || !pin) return false;
+  const providedBuf = Buffer.from(pin.trim(), "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
 export function createStudentSessionToken(student: StudentSession): string {
+  const secret = getSessionSecret();
+  if (!secret) {
+    throw new Error(getSessionSecretError() || "Missing SESSION_SECRET");
+  }
   const payload = {
     role: "student" as const,
     studentId: student.studentId,
@@ -144,62 +232,91 @@ export function createStudentSessionToken(student: StudentSession): string {
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const signature = signPayload(encoded);
+  const signature = signPayload(encoded, secret);
+  return `${encoded}.${signature}`;
+}
+
+export function createStaffSessionToken(): string {
+  const secret = getSessionSecret();
+  if (!secret) {
+    throw new Error(getSessionSecretError() || "Missing SESSION_SECRET");
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: StaffSession = {
+    role: "staff",
+    iat: nowSec,
+    exp: nowSec + SESSION_TTL_SECONDS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const signature = signPayload(encoded, secret);
   return `${encoded}.${signature}`;
 }
 
 export function verifyStudentSessionToken(token: string | undefined): StudentSession | null {
-  if (!token) return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-
-  const [encoded, providedSig] = parts;
-  if (!encoded || !providedSig) return null;
-
-  const expectedSig = signPayload(encoded);
-  const providedBuf = Buffer.from(providedSig, "utf8");
-  const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (providedBuf.length !== expectedBuf.length) return null;
-  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
-
-  try {
-    const decoded = JSON.parse(
-      Buffer.from(encoded, "base64url").toString("utf8")
-    ) as {
-      role?: string;
-      studentId?: string;
-      studentName?: string;
-      exp?: number;
-    };
-
-    if (decoded.role !== "student" || !decoded.studentId || !decoded.exp) {
-      return null;
-    }
-    if (decoded.exp < Math.floor(Date.now() / 1000)) {
-      return null;
-    }
-
-    // Ensure the student still exists in the pre-defined account registry
-    const account = getPredefinedStudentMap().get(decoded.studentId.trim().toUpperCase());
-    if (!account) return null;
-
-    return {
-      role: "student",
-      studentId: account.studentId,
-      studentName: account.studentName,
-    };
-  } catch {
+  const decoded = verifySignedToken(token);
+  if (!decoded || decoded.role !== "student" || typeof decoded.studentId !== "string") {
     return null;
   }
+
+  // Ensure the student still exists in the pre-defined account registry
+  const account = getPredefinedStudentMap().get(decoded.studentId.trim().toUpperCase());
+  if (!account) return null;
+
+  return {
+    role: "student",
+    studentId: account.studentId,
+    studentName: account.studentName,
+  };
 }
 
-export function buildStudentSessionCookieHeader(student: StudentSession): string {
+export function verifyStaffSessionToken(token: string | undefined): StaffSession | null {
+  const decoded = verifySignedToken(token);
+  if (!decoded || decoded.role !== "staff") {
+    return null;
+  }
+  return {
+    role: "staff",
+    iat: typeof decoded.iat === "number" ? decoded.iat : 0,
+    exp: decoded.exp as number,
+  };
+}
+
+function shouldUseSecureCookie(request?: Request | NextRequest): boolean {
+  if (!request) return false;
+  const proto = request.headers?.get?.("x-forwarded-proto");
+  if (proto) return proto.split(",")[0].trim().toLowerCase() === "https";
+  return typeof request.url === "string" && request.url.startsWith("https://");
+}
+
+export function buildStudentSessionCookieHeader(
+  student: StudentSession,
+  request?: Request | NextRequest
+): string {
   const token = createStudentSessionToken(student);
-  return `${STUDENT_SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}`;
+  const secureAttr = shouldUseSecureCookie(request) ? "; Secure" : "";
+  return `${STUDENT_SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}${secureAttr}`;
 }
 
-export function buildClearStudentSessionCookieHeader(): string {
-  return `${STUDENT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function buildClearStudentSessionCookieHeader(
+  request?: Request | NextRequest
+): string {
+  const secureAttr = shouldUseSecureCookie(request) ? "; Secure" : "";
+  return `${STUDENT_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`;
+}
+
+export function buildStaffSessionCookieHeader(
+  request?: Request | NextRequest
+): string {
+  const token = createStaffSessionToken();
+  const secureAttr = shouldUseSecureCookie(request) ? "; Secure" : "";
+  return `${STAFF_SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}${secureAttr}`;
+}
+
+export function buildClearStaffSessionCookieHeader(
+  request?: Request | NextRequest
+): string {
+  const secureAttr = shouldUseSecureCookie(request) ? "; Secure" : "";
+  return `${STAFF_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`;
 }
 
 function parseCookieHeader(cookieHeader: string | null): Map<string, string> {
@@ -234,11 +351,11 @@ export function getAuthSession(request?: Request | NextRequest): AuthSession {
   }
 
   const studentToken = readCookieFromRequest(request, STUDENT_SESSION_COOKIE);
-  const staffCookie = readCookieFromRequest(request, STAFF_SESSION_COOKIE);
+  const staffToken = readCookieFromRequest(request, STAFF_SESSION_COOKIE);
 
   return {
     student: verifyStudentSessionToken(studentToken),
-    isStaff: staffCookie === "authenticated",
+    isStaff: Boolean(verifyStaffSessionToken(staffToken)),
   };
 }
 

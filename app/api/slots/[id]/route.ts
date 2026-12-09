@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { getAuthSession } from "../../../../lib/auth.ts";
 import {
   getDb,
   saveDb,
@@ -12,13 +13,54 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const { student, isStaff } = getAuthSession(request);
+  if (!student && !isStaff) {
+    return Response.json({ error: "Staff authentication required" }, { status: 401 });
+  }
+  if (!isStaff) {
+    return Response.json(
+      { error: "Forbidden: staff role required to manage time slots" },
+      { status: 403 }
+    );
+  }
+
   const { id } = await params;
 
+  let body: {
+    capacity?: unknown;
+    startTime?: unknown;
+    endTime?: unknown;
+    disabled?: unknown;
+  };
   try {
-    const body = await request.json();
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  try {
+    const updates: {
+      capacity?: number;
+      startTime?: string;
+      endTime?: string;
+      disabled?: boolean;
+    } = {};
+
+    if (typeof body.capacity === "number" && Number.isInteger(body.capacity) && body.capacity > 0) {
+      updates.capacity = body.capacity;
+    }
+    if (typeof body.startTime === "string" && body.startTime.trim()) {
+      updates.startTime = body.startTime.trim();
+    }
+    if (typeof body.endTime === "string" && body.endTime.trim()) {
+      updates.endTime = body.endTime.trim();
+    }
+    if (typeof body.disabled === "boolean") {
+      updates.disabled = body.disabled;
+    }
 
     if (isPostgresConfigured()) {
-      const updated = await pgUpdateSlot(id, body);
+      const updated = await pgUpdateSlot(id, updates);
       if (!updated) {
         return Response.json({ error: "Slot not found" }, { status: 404 });
       }
@@ -33,51 +75,74 @@ export async function PATCH(
     }
 
     return await withSlotLock(id, async () => {
-      if (typeof body.capacity === "number" && body.capacity > 0) {
-        slot.capacity = body.capacity;
+      if (updates.capacity !== undefined) {
+        slot.capacity = updates.capacity;
       }
-      if (typeof body.startTime === "string" && body.startTime.trim()) {
-        slot.startTime = body.startTime.trim();
+      if (updates.startTime !== undefined) {
+        slot.startTime = updates.startTime;
       }
-      if (typeof body.endTime === "string" && body.endTime.trim()) {
-        slot.endTime = body.endTime.trim();
+      if (updates.endTime !== undefined) {
+        slot.endTime = updates.endTime;
       }
-      if (typeof body.disabled === "boolean") {
-        slot.disabled = body.disabled;
+      if (updates.disabled !== undefined) {
+        slot.disabled = updates.disabled;
       }
 
       await saveDb();
       return Response.json(slot);
     });
-  } catch {
-    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  } catch (err) {
+    console.error("[PATCH /api/slots/[id]] Error:", err);
+    return Response.json(
+      { error: "Unable to update time slot right now." },
+      { status: 500 }
+    );
   }
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const { student, isStaff } = getAuthSession(request);
+  if (!student && !isStaff) {
+    return Response.json({ error: "Staff authentication required" }, { status: 401 });
+  }
+  if (!isStaff) {
+    return Response.json(
+      { error: "Forbidden: staff role required to manage time slots" },
+      { status: 403 }
+    );
+  }
+
   const { id } = await params;
 
-  if (isPostgresConfigured()) {
-    const removed = await pgDeleteSlot(id);
-    if (!removed) {
+  try {
+    if (isPostgresConfigured()) {
+      const removed = await pgDeleteSlot(id);
+      if (!removed) {
+        return Response.json({ error: "Slot not found" }, { status: 404 });
+      }
+      return Response.json({ success: true, removed });
+    }
+
+    const db = await getDb();
+    const index = db.slots.findIndex((s) => s.id === id);
+
+    if (index === -1) {
       return Response.json({ error: "Slot not found" }, { status: 404 });
     }
-    return Response.json({ success: true, removed });
+
+    return await withSlotLock(id, async () => {
+      const removed = db.slots.splice(index, 1)[0];
+      await saveDb();
+      return Response.json({ success: true, removed });
+    });
+  } catch (err) {
+    console.error("[DELETE /api/slots/[id]] Error:", err);
+    return Response.json(
+      { error: "Unable to delete time slot right now." },
+      { status: 500 }
+    );
   }
-
-  const db = await getDb();
-  const index = db.slots.findIndex((s) => s.id === id);
-
-  if (index === -1) {
-    return Response.json({ error: "Slot not found" }, { status: 404 });
-  }
-
-  return await withSlotLock(id, async () => {
-    const removed = db.slots.splice(index, 1)[0];
-    await saveDb();
-    return Response.json({ success: true, removed });
-  });
 }

@@ -1,30 +1,70 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { Pool } from "pg";
 
 const DATABASE_URL =
   process.env.DATABASE_URL || "postgresql://localhost:5432/dormdine_test";
-const STAFF_PIN = process.env.STAFF_PIN || "1234";
+const STAFF_PIN = process.env.STAFF_PIN || "8426";
+const TEST_DATE = "2026-12-10";
+const TEST_NOW_ISO = process.env.DORMDINE_NOW_ISO || "2026-12-10T10:00:00+03:00";
 
-const ISOLATED_SLOT_ID = "e2e_slot_lunch";
-const ISOLATED_SLOT_ID_2 = "e2e_slot_lunch_2";
-const TEST_STUDENT_NAME = "Ayse Demir";
-const TEST_STUDENT_ID = "S20260001";
-const TEST_STUDENT_PASSWORD = "dorm2026!";
+const ISOLATED_SLOT_LUNCH = "e2e_slot_lunch";
+const ISOLATED_SLOT_LUNCH_2 = "e2e_slot_lunch_2";
+const ISOLATED_SLOT_ENDED = "e2e_slot_ended_bkf";
+const ISOLATED_DISH_SOLDOUT = "e2e_dish_soldout";
+const STAFF_ADDED_DISH_NAME = "E2E Staff Grilled Salmon";
+const DISH_SOLDOUT_NAME = "E2E Sold Out Special";
+const EXPIRED_RES_ID = "RESE2EEXP1";
+const CANCELLED_RES_ID = "RESE2ECAN1";
+
+const STUDENT_A = {
+  studentId: "S20260002",
+  studentName: "Mehmet Kaya",
+  password: "dorm2026!",
+};
+const STUDENT_B = {
+  studentId: "S20260003",
+  studentName: "Zeynep Arslan",
+  password: "dorm2026!",
+};
 
 let pool: Pool;
 
+async function assertNoHorizontalOverflow(page: Page, contextLabel: string) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.scrollWidth,
+    `${contextLabel}: horizontal overflow detected (scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth})`
+  ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+}
+
 async function cleanupIsolatedTestData() {
   await pool.query(
-    "DELETE FROM reservations WHERE slot_id IN ($1, $2) OR student_id = $3",
-    [ISOLATED_SLOT_ID, ISOLATED_SLOT_ID_2, TEST_STUDENT_ID]
+    "DELETE FROM reservations WHERE id IN ($1, $2) OR slot_id IN ($3, $4, $5) OR student_id IN ($6, $7)",
+    [
+      EXPIRED_RES_ID,
+      CANCELLED_RES_ID,
+      ISOLATED_SLOT_LUNCH,
+      ISOLATED_SLOT_LUNCH_2,
+      ISOLATED_SLOT_ENDED,
+      STUDENT_A.studentId,
+      STUDENT_B.studentId,
+    ]
   );
-  await pool.query("DELETE FROM time_slots WHERE id IN ($1, $2)", [
-    ISOLATED_SLOT_ID,
-    ISOLATED_SLOT_ID_2,
+  await pool.query(
+    "DELETE FROM menu_items WHERE id = $1 OR name = $2",
+    [ISOLATED_DISH_SOLDOUT, STAFF_ADDED_DISH_NAME]
+  );
+  await pool.query("DELETE FROM time_slots WHERE id IN ($1, $2, $3)", [
+    ISOLATED_SLOT_LUNCH,
+    ISOLATED_SLOT_LUNCH_2,
+    ISOLATED_SLOT_ENDED,
   ]);
 }
 
-test.describe("End-to-End Flow: Student Login -> Reservation -> QR Display -> Staff Manual Code Check-in", () => {
+test.describe("DormDine Presentation E2E: Separate Staff & Student Sessions, Mobile Viewports (320/390/430px), Time Rules & QR Check-in", () => {
   test.beforeAll(() => {
     pool = new Pool({ connectionString: DATABASE_URL });
   });
@@ -38,8 +78,29 @@ test.describe("End-to-End Flow: Student Login -> Reservation -> QR Display -> St
     await pool.query(
       `INSERT INTO time_slots (id, meal, start_time, end_time, capacity, booked, disabled)
        VALUES ($1, 'lunch', '12:15', '12:45', 10, 0, FALSE),
-              ($2, 'lunch', '12:45', '13:15', 10, 0, FALSE)`,
-      [ISOLATED_SLOT_ID, ISOLATED_SLOT_ID_2]
+              ($2, 'lunch', '12:45', '13:15', 10, 0, FALSE),
+              ($3, 'breakfast', '07:30', '08:00', 10, 0, FALSE)`,
+      [ISOLATED_SLOT_LUNCH, ISOLATED_SLOT_LUNCH_2, ISOLATED_SLOT_ENDED]
+    );
+    await pool.query(
+      `INSERT INTO menu_items (id, meal, date, name, quota, reserved, available)
+       VALUES ($1, 'lunch', $2, $3, 2, 2, TRUE)`,
+      [ISOLATED_DISH_SOLDOUT, TEST_DATE, DISH_SOLDOUT_NAME]
+    );
+    // Seed an expired breakfast reservation and a cancelled dinner reservation for STUDENT_A
+    await pool.query(
+      `INSERT INTO reservations (id, student_name, student_id, slot_id, meal, start_time, end_time, date, status)
+       VALUES ($1, $2, $3, $4, 'breakfast', '07:30', '08:00', $5, 'active'),
+              ($6, $2, $3, $7, 'dinner', '18:30', '19:00', $5, 'cancelled')`,
+      [
+        EXPIRED_RES_ID,
+        STUDENT_A.studentName,
+        STUDENT_A.studentId,
+        ISOLATED_SLOT_ENDED,
+        TEST_DATE,
+        CANCELLED_RES_ID,
+        "d3",
+      ]
     );
   });
 
@@ -51,168 +112,321 @@ test.describe("End-to-End Flow: Student Login -> Reservation -> QR Display -> St
     await pool.end();
   });
 
-  test("unauthenticated user is redirected to student login, signs in, books a slot with locked identity, opens QR, and staff checks in via manual code", async ({
-    page,
+  test("Full flow in separate Staff & Student sessions (mobile 390px student) -> Menu add -> Reserve -> Minimal QR -> Check-in -> Account switch isolation", async ({
+    browser,
     request,
   }) => {
-    // 0. Direct unauthenticated reservation API attempt must return 401
-    const unauthApiRes = await request.post("/api/reservations", {
-      data: { slotId: ISOLATED_SLOT_ID },
+    // 0. Unauthenticated API attempts must return 401
+    expect(
+      (
+        await request.post("/api/reservations", {
+          data: { slotId: ISOLATED_SLOT_LUNCH, menuItemId: ISOLATED_DISH_SOLDOUT },
+        })
+      ).status()
+    ).toBe(401);
+    expect(
+      (
+        await request.post("/api/menu", {
+          data: { meal: "lunch", date: TEST_DATE, name: "Blocked", quota: 5 },
+        })
+      ).status()
+    ).toBe(401);
+    expect((await request.get("/api/reports/export")).status()).toBe(401);
+
+    // ─── Separate Context 1: Staff (Desktop) ──────────────────────────────────
+    const staffContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
     });
-    expect(unauthApiRes.status()).toBe(401);
+    await staffContext.clock.setFixedTime(new Date(TEST_NOW_ISO));
+    const staffPage = await staffContext.newPage();
 
-    // 1. Unauthenticated user clicks "Reserve" in navbar -> redirected to /login
-    await page.goto("/");
-    await page.locator("#nav-reserve-link").click();
-    await expect(page).toHaveURL(/\/login/);
+    await staffPage.goto("/staff");
+    await expect(staffPage.locator("#staff-pin-input")).toBeVisible();
+    // Production build must NOT show default PIN 1234 hint
+    await expect(staffPage.getByText("Default development PIN")).toHaveCount(0);
 
-    // 2. Unauthenticated user returns to home, picks Lunch, clicks "Choose Time Slot" -> redirected to /login?next=/reserve?meal=lunch
-    await page.goto("/");
-    await page.locator("#meal-card-lunch").click();
-    await page.locator("#continue-to-slots").click();
-    await expect(page).toHaveURL(/\/login\?next=%2Freserve%3Fmeal%3Dlunch/);
+    await staffPage.locator("#staff-pin-input").fill(STAFF_PIN);
+    await staffPage.locator("#staff-pin-submit-btn").click();
+    await expect(staffPage.getByText("Staff Verified")).toBeVisible();
 
-    // Unregistered student ID must be rejected (no open signup)
-    await page.locator("#login-student-id").fill("S99999999");
-    await page.locator("#login-password").fill("invalid");
-    await page.locator("#student-login-submit-btn").click();
-    await expect(page.locator('main [role="alert"]')).toContainText(
-      "Invalid student ID or password"
-    );
+    // Clarified stat cards with date scope & data source
+    await expect(staffPage.getByTestId("stat-slot-occupancy")).toContainText("Slot Occupancy");
+    await expect(staffPage.getByTestId("stat-active-today")).toContainText(TEST_DATE);
+    await expect(staffPage.getByTestId("stat-checkedin-today")).toContainText(TEST_DATE);
 
-    // 3. Pre-defined student signs in and automatically returns to /reserve?meal=lunch
-    await page.locator("#login-student-id").fill(TEST_STUDENT_ID);
-    await page.locator("#login-password").fill(TEST_STUDENT_PASSWORD);
-    await page.locator("#student-login-submit-btn").click();
+    // Staff adds a new dish in Menu Management and verifies persistence after reload
+    await staffPage.locator("#tab-menu").click();
+    await expect(staffPage.locator("#menu-filter-date")).toHaveValue(TEST_DATE);
+    await staffPage.locator("#menu-meal-select").selectOption("lunch");
+    await staffPage.locator("#menu-name-input").fill(STAFF_ADDED_DISH_NAME);
+    await staffPage.locator("#menu-quota-input").fill("12");
+    await staffPage.locator("#add-menu-submit-btn").click();
 
-    await expect(page).toHaveURL(/\/reserve\?meal=lunch/);
+    await expect(staffPage.getByText(`Added "${STAFF_ADDED_DISH_NAME}"`)).toBeVisible();
 
-    // Verify student identity is loaded from server session and non-editable (readOnly)
-    const reserveNameInput = page.getByTestId("reserve-student-name");
-    const reserveIdInput = page.getByTestId("reserve-student-id");
-    await expect(reserveNameInput).toHaveValue(TEST_STUDENT_NAME);
-    await expect(reserveNameInput).toHaveAttribute("readonly", "");
-    await expect(reserveIdInput).toHaveValue(TEST_STUDENT_ID);
-    await expect(reserveIdInput).toHaveAttribute("readonly", "");
+    // Reload page and confirm dish persisted in PostgreSQL
+    await staffPage.reload();
+    await expect(staffPage.getByText("Staff Verified")).toBeVisible();
+    await staffPage.locator("#tab-menu").click();
+    await expect(
+      staffPage.locator(`input[value="${STAFF_ADDED_DISH_NAME}"]`)
+    ).toBeVisible();
 
-    // 4. Student selects the isolated PostgreSQL lunch slot and confirms reservation
-    const slotButton = page.locator(`#slot-${ISOLATED_SLOT_ID}`);
-    await expect(slotButton).toBeVisible();
-    await expect(slotButton).toContainText("12:15 – 12:45");
-    await expect(slotButton).toContainText("10 available");
+    // ─── Separate Context 2: Student (Mobile 390x844) ─────────────────────────
+    const studentContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+    });
+    await studentContext.clock.setFixedTime(new Date(TEST_NOW_ISO));
+    const studentPage = await studentContext.newPage();
 
-    await slotButton.click();
-    await page.locator("#confirm-reservation").click();
+    // Unauthenticated student redirected to /login
+    await studentPage.goto("/");
+    await assertNoHorizontalOverflow(studentPage, "Mobile 390px Home (logged out)");
 
-    await expect(page.getByText("Reservation Confirmed!")).toBeVisible();
+    // Verify single-column meal cards on mobile (390px)
+    const breakfastBox = await studentPage.locator("#meal-card-breakfast").boundingBox();
+    const lunchBox = await studentPage.locator("#meal-card-lunch").boundingBox();
+    expect(breakfastBox && lunchBox).toBeTruthy();
+    expect(lunchBox!.y).toBeGreaterThan(breakfastBox!.y + breakfastBox!.height - 4);
 
-    const reservationIdLocator = page.getByTestId("reservation-id");
-    await expect(reservationIdLocator).toBeVisible();
-    const reservationId = (await reservationIdLocator.innerText()).trim();
+    await studentPage.locator("#meal-card-lunch").click();
+    await studentPage.locator("#continue-to-slots").click();
+    await expect(studentPage).toHaveURL(/\/login\?next=%2Freserve%3Fmeal%3Dlunch/);
+    await assertNoHorizontalOverflow(studentPage, "Mobile 390px Login");
+
+    // Sign in as STUDENT_A
+    await studentPage.locator("#login-student-id").fill(STUDENT_A.studentId);
+    await studentPage.locator("#login-password").fill(STUDENT_A.password);
+    await studentPage.locator("#student-login-submit-btn").click();
+    await expect(studentPage).toHaveURL(/\/reserve\?meal=lunch/);
+    await assertNoHorizontalOverflow(studentPage, "Mobile 390px Reserve");
+
+    // Verify compact mobile account bar shows BOTH student name and ID
+    const mobileAccountBar = studentPage
+      .getByRole("banner")
+      .getByTestId("mobile-student-account-bar");
+    await expect(mobileAccountBar).toBeVisible();
+    await expect(mobileAccountBar).toContainText(STUDENT_A.studentName);
+    await expect(mobileAccountBar).toContainText(STUDENT_A.studentId);
+
+    // Student-only session must get 403 on staff endpoints (menu, slots, reports)
+    expect(
+      (
+        await studentPage.request.post("/api/menu", {
+          data: { meal: "lunch", date: TEST_DATE, name: "Hacked", quota: 5 },
+        })
+      ).status()
+    ).toBe(403);
+    expect(
+      (
+        await studentPage.request.post("/api/slots", {
+          data: { meal: "lunch", startTime: "14:00", endTime: "14:30", capacity: 10 },
+        })
+      ).status()
+    ).toBe(403);
+    expect((await studentPage.request.get("/api/reports/export")).status()).toBe(403);
+
+    // Verify past breakfast slot shows "Ended" and is disabled
+    await studentPage.goto("/reserve?meal=breakfast");
+    const endedSlotBtn = studentPage.locator(`#slot-${ISOLATED_SLOT_ENDED}`);
+    await expect(endedSlotBtn).toBeVisible();
+    await expect(endedSlotBtn).toContainText("Ended");
+    await expect(endedSlotBtn).toBeDisabled();
+
+    // Go back to lunch reservation
+    await studentPage.goto("/reserve?meal=lunch");
+    const lunchSlotBtn = studentPage.locator(`#slot-${ISOLATED_SLOT_LUNCH}`);
+    await expect(lunchSlotBtn).toBeVisible();
+    await lunchSlotBtn.click();
+
+    await expect(studentPage.getByTestId("dish-selection-section")).toBeVisible();
+    // Sold-out dish is visible and disabled
+    const soldOutDish = studentPage.locator(`#dish-${ISOLATED_DISH_SOLDOUT}`);
+    await expect(soldOutDish).toBeVisible();
+    await expect(soldOutDish).toBeDisabled();
+
+    // Staff-added dish is visible for student and selectable
+    const staffDishBtn = studentPage
+      .locator('[data-testid^="dish-card-"]')
+      .filter({ hasText: STAFF_ADDED_DISH_NAME });
+    await expect(staffDishBtn).toBeVisible();
+    await staffDishBtn.click();
+
+    // Summary displays date, slot, and single selected dish
+    await expect(studentPage.getByTestId("summary-date")).toHaveText(TEST_DATE);
+    await expect(studentPage.getByTestId("summary-time")).toHaveText("12:15 – 12:45");
+    await expect(studentPage.getByTestId("summary-dish")).toHaveText(STAFF_ADDED_DISH_NAME);
+
+    await studentPage.locator("#confirm-reservation").click();
+    await expect(studentPage.getByText("Reservation Confirmed!")).toBeVisible();
+
+    const reservationId = (
+      await studentPage.getByTestId("reservation-id").innerText()
+    ).trim();
     expect(reservationId).toMatch(/^RES[A-Z0-9]+$/);
 
-    // Assert confirmation QR code SVG is rendered visibly
-    const confirmQrSvg = page
-      .getByTestId("reservation-qr-container")
-      .locator("svg");
-    await expect(confirmQrSvg).toBeVisible();
-    const confirmQrBox = await confirmQrSvg.boundingBox();
-    expect(confirmQrBox).not.toBeNull();
-    expect(confirmQrBox!.width).toBeGreaterThan(100);
-    expect(confirmQrBox!.height).toBeGreaterThan(100);
+    // Verify minimal QR payload (strictly { id })
+    const qrContainer = studentPage.getByTestId("reservation-qr-container");
+    await expect(qrContainer.locator("svg")).toBeVisible();
+    const rawPayload = await qrContainer.getAttribute("data-qr-payload");
+    expect(rawPayload).toBeTruthy();
+    expect(JSON.parse(rawPayload!)).toEqual({ id: reservationId });
 
-    // Verify PostgreSQL persisted the active reservation with session owner & incremented booked count
-    const preCheckInDb = await pool.query(
-      "SELECT status, slot_id, student_id, student_name FROM reservations WHERE id = $1",
-      [reservationId]
-    );
-    expect(preCheckInDb.rows).toHaveLength(1);
-    expect(preCheckInDb.rows[0].status).toBe("active");
-    expect(preCheckInDb.rows[0].slot_id).toBe(ISOLATED_SLOT_ID);
-    expect(preCheckInDb.rows[0].student_id).toBe(TEST_STUDENT_ID);
-    expect(preCheckInDb.rows[0].student_name).toBe(TEST_STUDENT_NAME);
-
-    const slotDbAfterBook = await pool.query(
-      "SELECT booked FROM time_slots WHERE id = $1",
-      [ISOLATED_SLOT_ID]
-    );
-    expect(slotDbAfterBook.rows[0].booked).toBe(1);
-
-    // Verify second active reservation for the same meal is rejected with 409
-    const duplicateAttempt = await page.request.post("/api/reservations", {
-      data: { slotId: ISOLATED_SLOT_ID_2 },
+    // Second active lunch reservation rejected with 409
+    const dupRes = await studentPage.request.post("/api/reservations", {
+      data: { slotId: ISOLATED_SLOT_LUNCH_2, menuItemId: ISOLATED_DISH_SOLDOUT },
     });
-    expect(duplicateAttempt.status()).toBe(409);
+    expect([409]).toContain(dupRes.status());
 
-    // 5. Student opens My Reservations and views the QR code
-    await page.locator("#go-to-my-reservations").click();
-    await expect(page).toHaveURL(/\/my-reservations$/);
+    // Open My Reservations on mobile (390px)
+    await studentPage.locator("#go-to-my-reservations").click();
+    await expect(studentPage).toHaveURL(/\/my-reservations$/);
+    await assertNoHorizontalOverflow(studentPage, "Mobile 390px My Reservations");
 
-    const reservationCard = page.locator(`#reservation-item-${reservationId}`);
-    await expect(reservationCard).toBeVisible();
-    await expect(reservationCard).toContainText("Active");
-    await expect(reservationCard).toContainText(reservationId);
+    // Active tab must NOT include the expired breakfast reservation
+    await expect(studentPage.locator(`#reservation-item-${EXPIRED_RES_ID}`)).toHaveCount(0);
+    await expect(studentPage.locator(`#reservation-item-${reservationId}`)).toBeVisible();
+    await expect(
+      studentPage.getByTestId(`my-res-dish-${reservationId}`)
+    ).toContainText(STAFF_ADDED_DISH_NAME);
 
-    await page.locator(`#show-qr-${reservationId}`).click();
+    // Open QR on mobile -> verify QR renders full-width BELOW reservation card
+    await studentPage.locator(`#show-qr-${reservationId}`).click();
+    const cardBox = await studentPage
+      .locator(`#reservation-item-${reservationId}`)
+      .boundingBox();
+    const qrPanelBox = await studentPage
+      .getByTestId("my-reservations-qr-panel")
+      .boundingBox();
+    expect(cardBox && qrPanelBox).toBeTruthy();
+    expect(qrPanelBox!.y).toBeGreaterThanOrEqual(cardBox!.y + cardBox!.height - 4);
+    await assertNoHorizontalOverflow(studentPage, "Mobile 390px My Reservations with QR");
 
-    const myReservationsMain = page
-      .locator("main")
-      .filter({ has: page.getByRole("heading", { name: "My Reservations" }) });
-    const myResQrContainer = myReservationsMain.getByTestId(
-      "reservation-qr-container"
-    );
-    await expect(myResQrContainer).toBeVisible();
-    const myResQrSvg = myResQrContainer.locator("svg");
-    await expect(myResQrSvg).toBeVisible();
-    await expect(myResQrSvg.locator("path").first()).toBeVisible();
-    const myResQrBox = await myResQrSvg.boundingBox();
-    expect(myResQrBox).not.toBeNull();
-    expect(myResQrBox!.width).toBeGreaterThan(100);
-    expect(myResQrBox!.height).toBeGreaterThan(100);
-    await expect(myReservationsMain.getByTestId("reservation-id")).toHaveText(
-      reservationId
-    );
+    // Resize to desktop (1280px) -> verify 2-column side-by-side QR layout is preserved
+    await studentPage.setViewportSize({ width: 1280, height: 800 });
+    const desktopCardBox = await studentPage
+      .locator(`#reservation-item-${reservationId}`)
+      .boundingBox();
+    const desktopQrBox = await studentPage
+      .getByTestId("my-reservations-qr-panel")
+      .boundingBox();
+    expect(desktopCardBox && desktopQrBox).toBeTruthy();
+    expect(desktopQrBox!.x).toBeGreaterThan(desktopCardBox!.x + desktopCardBox!.width - 10);
+    await studentPage.setViewportSize({ width: 390, height: 844 });
 
-    // 6. Staff logs in with PIN and checks in the reservation using manual code entry (NOT camera scan)
-    await page.goto("/staff");
-    await expect(page.locator("#staff-pin-input")).toBeVisible();
-    await page.locator("#staff-pin-input").fill(STAFF_PIN);
-    await page.locator("#staff-pin-submit-btn").click();
+    // Switch to All Reservations tab -> verify expired & cancelled have NO QR button
+    await studentPage.locator("#tab-all-reservations").click();
+    const expiredCard = studentPage.locator(`#reservation-item-${EXPIRED_RES_ID}`);
+    await expect(expiredCard).toBeVisible();
+    await expect(expiredCard).toContainText("Expired");
+    await expect(studentPage.locator(`#show-qr-${EXPIRED_RES_ID}`)).toHaveCount(0);
+    await expect(studentPage.locator(`#remove-reservation-${EXPIRED_RES_ID}`)).toHaveCount(0);
 
-    await expect(page.getByText("Staff Verified")).toBeVisible();
-    await page.locator("#tab-checkin").click();
+    const cancelledCard = studentPage.locator(`#reservation-item-${CANCELLED_RES_ID}`);
+    await expect(cancelledCard).toBeVisible();
+    await expect(cancelledCard).toContainText("Cancelled");
+    await expect(studentPage.locator(`#show-qr-${CANCELLED_RES_ID}`)).toHaveCount(0);
 
-    const staffRow = page.getByTestId(`staff-reservation-row-${reservationId}`);
+    // ─── Separate Context 1: Staff checks in Student A via manual code ────────
+    await staffPage.locator("#tab-checkin").click();
+    await staffPage.locator("#refresh-btn").click();
+    const staffRow = staffPage.getByTestId(`staff-reservation-row-${reservationId}`);
     await expect(staffRow).toBeVisible();
-    await expect(staffRow).toContainText("Active");
-    await expect(page.locator(`#checkin-btn-${reservationId}`)).toBeVisible();
+    await expect(staffRow).toContainText(STAFF_ADDED_DISH_NAME);
 
-    await page.locator("#manual-code-input").fill(reservationId);
-    await page.locator("#manual-checkin-btn").click();
-
-    const alertBanner = page.locator('main [role="alert"]');
-    await expect(alertBanner).toBeVisible();
-    await expect(alertBanner).toContainText("Check-in Successful!");
-    await expect(alertBanner).toContainText("CONFIRMED");
-    await expect(alertBanner).toContainText(
-      `Welcome, ${TEST_STUDENT_NAME}! (${TEST_STUDENT_ID})`
+    // Expired reservation in staff list shows "Expired" and has no Check In button
+    const staffExpiredRow = staffPage.getByTestId(
+      `staff-reservation-row-${EXPIRED_RES_ID}`
     );
+    await expect(staffExpiredRow).toContainText("Expired");
+    await expect(staffPage.locator(`#checkin-btn-${EXPIRED_RES_ID}`)).toHaveCount(0);
 
-    await expect(page.locator(`#checkin-btn-${reservationId}`)).toBeHidden();
+    await staffPage.locator("#manual-code-input").fill(reservationId);
+    await staffPage.locator("#manual-checkin-btn").click();
+
+    const alertBanner = staffPage.locator('main [role="alert"]');
+    await expect(alertBanner).toContainText("Check-in Successful!");
+    await expect(staffPage.getByTestId("checkin-result-dish")).toContainText(
+      STAFF_ADDED_DISH_NAME
+    );
     await expect(staffRow).toContainText("Checked In");
 
-    // 7. Verify status change in API (using authenticated page context) and PostgreSQL database
-    const apiCheck = await page.request.get(`/api/reservations/${reservationId}`);
-    expect(apiCheck.status()).toBe(200);
-    const apiBody = await apiCheck.json();
-    expect(apiBody.id).toBe(reservationId);
-    expect(apiBody.status).toBe("checked-in");
+    // ─── Student Context: Reload shows Checked In, then logout & switch user ──
+    await studentPage.reload();
+    await studentPage.locator("#tab-all-reservations").click();
+    await expect(
+      studentPage.locator(`#reservation-item-${reservationId}`)
+    ).toContainText("Checked In");
 
-    const postCheckInDb = await pool.query(
-      "SELECT status FROM reservations WHERE id = $1",
-      [reservationId]
-    );
-    expect(postCheckInDb.rows).toHaveLength(1);
-    expect(postCheckInDb.rows[0].status).toBe("checked-in");
+    // Sign out as STUDENT_A and sign in as STUDENT_B -> STUDENT_A's data must not appear
+    await studentPage
+      .getByRole("banner")
+      .locator("#mobile-student-logout-btn")
+      .click();
+    await expect(studentPage).toHaveURL(/\/login/);
+
+    await studentPage.locator("#login-student-id").fill(STUDENT_B.studentId);
+    await studentPage.locator("#login-password").fill(STUDENT_B.password);
+    await studentPage.locator("#student-login-submit-btn").click();
+    await studentPage.goto("/my-reservations");
+
+    await expect(studentPage.locator(`#reservation-item-${reservationId}`)).toHaveCount(0);
+    await expect(
+      studentPage.getByText("No reservations yet", { exact: true })
+    ).toBeVisible();
+
+    await staffContext.close();
+    await studentContext.close();
+  });
+
+  test("Responsive mobile audit across 320px, 390px, and 430px viewports (zero horizontal overflow & single-row scrollable staff tabs)", async ({
+    browser,
+  }) => {
+    const mobileWidths = [320, 390, 430];
+
+    for (const width of mobileWidths) {
+      const ctx = await browser.newContext({
+        viewport: { width, height: 800 },
+      });
+      await ctx.clock.setFixedTime(new Date(TEST_NOW_ISO));
+      const page = await ctx.newPage();
+
+      // Login & Home
+      await page.goto("/login");
+      await assertNoHorizontalOverflow(page, `${width}px /login`);
+
+      await page.locator("#login-student-id").fill(STUDENT_A.studentId);
+      await page.locator("#login-password").fill(STUDENT_A.password);
+      await page.locator("#student-login-submit-btn").click();
+      await expect(page).toHaveURL(/\/$/);
+      await assertNoHorizontalOverflow(page, `${width}px /`);
+
+      // Reserve
+      await page.goto("/reserve?meal=lunch");
+      await assertNoHorizontalOverflow(page, `${width}px /reserve`);
+
+      // My Reservations
+      await page.goto("/my-reservations");
+      await assertNoHorizontalOverflow(page, `${width}px /my-reservations`);
+
+      // Staff Panel (login + single-row scrollable tabs + Menu Management form)
+      await page.goto("/staff");
+      await assertNoHorizontalOverflow(page, `${width}px /staff login`);
+      await page.locator("#staff-pin-input").fill(STAFF_PIN);
+      await page.locator("#staff-pin-submit-btn").click();
+      await expect(page.getByText("Staff Verified")).toBeVisible();
+      await assertNoHorizontalOverflow(page, `${width}px /staff overview`);
+
+      // Verify all staff tabs share a single horizontal row (top coordinates equal)
+      const tabTops = await page
+        .locator('[data-testid="staff-tabs-row"] > button')
+        .evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+      expect(new Set(tabTops).size).toBe(1);
+
+      await page.locator("#tab-menu").click();
+      await assertNoHorizontalOverflow(page, `${width}px /staff menu`);
+
+      await ctx.close();
+    }
   });
 });

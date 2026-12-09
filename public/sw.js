@@ -1,7 +1,7 @@
 // DormDine Offline Service Worker
-// Enables offline reservation QR code display and shell caching for low-connectivity dining halls.
+// Enables offline shell caching for low-connectivity dining halls without caching private session or reservation API payloads.
 
-const CACHE_NAME = "dormdine-cache-v1";
+const CACHE_NAME = "dormdine-cache-v2";
 const STATIC_ASSETS = [
   "/",
   "/my-reservations",
@@ -47,8 +47,19 @@ self.addEventListener("fetch", (event) => {
   // Avoid intercepting chrome extensions or non-http protocols
   if (!request.url.startsWith("http")) return;
 
-  // For API calls, try network first, fallback to cached data if available
-  if (request.url.includes("/api/")) {
+  const url = new URL(request.url);
+
+  // Never cache authenticated or user-specific API endpoints to avoid cross-account leaks
+  if (
+    url.pathname.startsWith("/api/auth/") ||
+    url.pathname.startsWith("/api/reservations") ||
+    url.pathname.startsWith("/api/reports")
+  ) {
+    return;
+  }
+
+  // For public read-only API calls (slots/menu), network-first with cache fallback
+  if (url.pathname.startsWith("/api/")) {
     event.respondWith(
       fetch(request)
         .then((response) => {

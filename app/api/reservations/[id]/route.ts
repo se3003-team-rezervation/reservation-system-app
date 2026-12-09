@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { getAuthSession } from "../../../../lib/auth.ts";
+import { getIstanbulToday, isSlotEnded } from "../../../../lib/time.ts";
 import {
   getDb,
   saveDb,
@@ -73,12 +74,30 @@ export async function PATCH(
         { status: 409 }
       );
     }
+    if (reservation.status === "checked-in") {
+      return Response.json(
+        { error: "Cannot cancel a checked-in reservation" },
+        { status: 409 }
+      );
+    }
+    if (isSlotEnded(reservation.endTime, reservation.date)) {
+      return Response.json(
+        { error: "Cannot cancel a reservation after its time slot has ended" },
+        { status: 400 }
+      );
+    }
 
     return await withSlotLock(reservation.slotId, async () => {
       if (reservation.status === "active") {
         const slot = db.slots.find((s) => s.id === reservation.slotId);
         if (slot && slot.booked > 0) {
           slot.booked -= 1;
+        }
+        if (reservation.menuItemId) {
+          const menuItem = db.menuItems.find((m) => m.id === reservation.menuItemId);
+          if (menuItem && menuItem.reserved > 0) {
+            menuItem.reserved -= 1;
+          }
         }
       }
       reservation.status = "cancelled";
@@ -132,6 +151,21 @@ export async function PATCH(
 
   if (reservation.status === "cancelled") {
     return Response.json({ error: "Reservation is cancelled" }, { status: 409 });
+  }
+
+  const today = getIstanbulToday();
+  if (reservation.date > today) {
+    return Response.json(
+      { error: "Cannot check in a reservation scheduled for a future date" },
+      { status: 400 }
+    );
+  }
+
+  if (isSlotEnded(reservation.endTime, reservation.date)) {
+    return Response.json(
+      { error: "Cannot check in an expired reservation" },
+      { status: 400 }
+    );
   }
 
   reservation.status = "checked-in";
@@ -203,12 +237,32 @@ export async function DELETE(
     );
   }
 
+  if (reservation.status === "checked-in") {
+    return Response.json(
+      { error: "Cannot cancel a checked-in reservation" },
+      { status: 409 }
+    );
+  }
+
+  if (isSlotEnded(reservation.endTime, reservation.date)) {
+    return Response.json(
+      { error: "Cannot cancel a reservation after its time slot has ended" },
+      { status: 400 }
+    );
+  }
+
   return await withSlotLock(reservation.slotId, async () => {
-    // Automatic quota release: decrement slot booking if reservation was active
+    // Automatic quota release: decrement BOTH slot booking and dish portion quota if active
     if (reservation.status === "active") {
       const slot = db.slots.find((s) => s.id === reservation.slotId);
       if (slot && slot.booked > 0) {
         slot.booked -= 1;
+      }
+      if (reservation.menuItemId) {
+        const menuItem = db.menuItems.find((m) => m.id === reservation.menuItemId);
+        if (menuItem && menuItem.reserved > 0) {
+          menuItem.reserved -= 1;
+        }
       }
     }
 

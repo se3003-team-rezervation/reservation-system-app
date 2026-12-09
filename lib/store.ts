@@ -1,7 +1,11 @@
 import { promises as fs } from "fs";
 import path from "path";
-import type { TimeSlot, Reservation } from "./types.ts";
-import { createSeedSlots, createSeedReservations } from "./mockStore.ts";
+import type { TimeSlot, Reservation, MenuItem } from "./types.ts";
+import {
+  createSeedSlots,
+  createSeedReservations,
+  createSeedMenuItems,
+} from "./mockStore.ts";
 import {
   isPostgresConfigured,
   getPgPool,
@@ -9,6 +13,11 @@ import {
   pgGetSlots,
   pgGetReservations,
   pgGetReservationsByStudent,
+  pgGetMenuItems,
+  pgGetMenuItemById,
+  pgCreateMenuItem,
+  pgUpdateMenuItem,
+  pgDeleteMenuItem,
   pgResetDb,
   pgCreateReservationTx,
   pgCancelReservationTx,
@@ -27,6 +36,11 @@ export {
   pgGetSlots,
   pgGetReservations,
   pgGetReservationsByStudent,
+  pgGetMenuItems,
+  pgGetMenuItemById,
+  pgCreateMenuItem,
+  pgUpdateMenuItem,
+  pgDeleteMenuItem,
   pgResetDb,
   pgCreateReservationTx,
   pgCancelReservationTx,
@@ -41,6 +55,7 @@ export {
 export interface DbState {
   slots: TimeSlot[];
   reservations: Reservation[];
+  menuItems: MenuItem[];
 }
 
 type StoreGlobal = typeof globalThis & {
@@ -61,10 +76,17 @@ export function getDataFilePath(): string {
 }
 
 function createSeedState(): DbState {
-  return { slots: createSeedSlots(), reservations: createSeedReservations() };
+  return {
+    slots: createSeedSlots(),
+    reservations: createSeedReservations(),
+    menuItems: createSeedMenuItems(),
+  };
 }
 
-function isValidState(value: unknown): value is DbState {
+function isValidState(value: unknown): value is Partial<DbState> & {
+  slots: TimeSlot[];
+  reservations: Reservation[];
+} {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -80,7 +102,18 @@ async function loadFromDisk(): Promise<DbState> {
   try {
     const raw = await fs.readFile(/*turbopackIgnore: true*/ file, "utf8");
     const parsed: unknown = JSON.parse(raw);
-    if (isValidState(parsed)) return parsed;
+    if (isValidState(parsed)) {
+      const hasMenuItems = Array.isArray(parsed.menuItems);
+      const normalized: DbState = {
+        slots: parsed.slots,
+        reservations: parsed.reservations,
+        menuItems: hasMenuItems ? parsed.menuItems! : createSeedMenuItems(),
+      };
+      if (!hasMenuItems) {
+        await writeToDisk(normalized);
+      }
+      return normalized;
+    }
     console.warn(`[store] Invalid data in ${file}; re-seeding.`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -105,14 +138,21 @@ async function writeToDisk(state: DbState): Promise<void> {
 /** Returns the live store state (from PostgreSQL if configured, or from disk/memory). */
 export async function getDb(): Promise<DbState> {
   if (isPostgresConfigured()) {
-    const [slots, reservations] = await Promise.all([
+    const [slots, reservations, menuItems] = await Promise.all([
       pgGetSlots({ includeDisabled: true }),
       pgGetReservations(),
+      pgGetMenuItems({ includeUnavailable: true }),
     ]);
-    return { slots, reservations };
+    return { slots, reservations, menuItems };
   }
 
-  if (g.__dormDineDb) return g.__dormDineDb;
+  if (g.__dormDineDb) {
+    if (!Array.isArray(g.__dormDineDb.menuItems)) {
+      g.__dormDineDb.menuItems = createSeedMenuItems();
+      await writeToDisk(g.__dormDineDb);
+    }
+    return g.__dormDineDb;
+  }
   if (!g.__dormDineDbLoading) {
     g.__dormDineDbLoading = loadFromDisk().then((state) => {
       g.__dormDineDb = state;
@@ -133,13 +173,18 @@ export async function saveDb(): Promise<void> {
 }
 
 /** Replaces the store contents (defaults to seed data). Intended for tests. */
-export async function resetDb(state?: DbState): Promise<DbState> {
+export async function resetDb(state?: Partial<DbState>): Promise<DbState> {
   if (isPostgresConfigured()) {
-    await pgResetDb(state?.slots, state?.reservations);
+    await pgResetDb(state?.slots, state?.reservations, state?.menuItems);
     return getDb();
   }
 
-  const next = state ?? createSeedState();
+  const seed = createSeedState();
+  const next: DbState = {
+    slots: state?.slots ?? seed.slots,
+    reservations: state?.reservations ?? seed.reservations,
+    menuItems: state?.menuItems ?? seed.menuItems,
+  };
   g.__dormDineDb = next;
   g.__dormDineDbLoading = undefined;
   await writeToDisk(next);
@@ -147,25 +192,25 @@ export async function resetDb(state?: DbState): Promise<DbState> {
 }
 
 /**
- * Concurrency lock handling to prevent slot overbooking in non-Postgres storage.
+ * Concurrency lock handling to prevent slot/menu overbooking in non-Postgres storage.
  */
 const slotLocks = new Map<string, Promise<void>>();
 
-export async function withSlotLock<T>(slotId: string, fn: () => Promise<T>): Promise<T> {
-  const previousLock = slotLocks.get(slotId) ?? Promise.resolve();
+export async function withSlotLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const previousLock = slotLocks.get(lockKey) ?? Promise.resolve();
   let release: () => void;
   const currentLock = new Promise<void>((resolve) => {
     release = resolve;
   });
-  slotLocks.set(slotId, currentLock);
+  slotLocks.set(lockKey, currentLock);
 
   try {
     await previousLock;
     return await fn();
   } finally {
     release!();
-    if (slotLocks.get(slotId) === currentLock) {
-      slotLocks.delete(slotId);
+    if (slotLocks.get(lockKey) === currentLock) {
+      slotLocks.delete(lockKey);
     }
   }
 }
