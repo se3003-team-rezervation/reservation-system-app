@@ -564,6 +564,14 @@ export default function MyReservationsPage() {
                       <p style={{ color: "rgba(255,255,255,0.5)", fontSize: "0.8125rem", margin: "0.2rem 0 0" }}>
                         {res.startTime} – {res.endTime} &nbsp;·&nbsp; {res.date}
                       </p>
+                      {res.menuItemName && (
+                        <p
+                          data-testid={`my-res-dish-${res.id}`}
+                          style={{ color: "#a5b4fc", fontSize: "0.8125rem", margin: "0.2rem 0 0", fontWeight: 600 }}
+                        >
+                          Dish: {res.menuItemName}
+                        </p>
+                      )}
                       <p
                         style={{
                           color: "rgba(255,255,255,0.3)",

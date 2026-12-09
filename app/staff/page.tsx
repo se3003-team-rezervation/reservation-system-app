@@ -30,9 +30,11 @@ import {
   Download,
   Printer,
   FileSpreadsheet,
+  UtensilsCrossed,
 } from "lucide-react";
 import { soundFeedback } from "@/lib/audio";
 import OccupancyAnalytics from "@/components/OccupancyAnalytics";
+import StaffMenuManager from "@/components/StaffMenuManager";
 
 const QRScanner = dynamic(() => import("@/components/QRScanner"), {
   ssr: false,
@@ -64,7 +66,7 @@ export default function StaffPage() {
   const [manualCode, setManualCode] = useState("");
   const [checkResult, setCheckResult] = useState<CheckResult | null>(null);
   const [loadingSlots, setLoadingSlots] = useState(true);
-  const [activeTab, setActiveTab] = useState<"overview" | "analytics" | "checkin" | "slots">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "analytics" | "checkin" | "slots" | "menu">("overview");
   const [processing, setProcessing] = useState(false);
   const soundEnabled = useSyncExternalStore(
     soundFeedback.subscribe,
@@ -318,7 +320,7 @@ export default function StaffPage() {
   const checkedInCount = reservations.filter((r) => r.status === "checked-in").length;
   const totalBooked = slots.reduce((s, slot) => s + slot.booked, 0);
 
-  const tabStyle = (tab: "overview" | "analytics" | "checkin" | "slots") => ({
+  const tabStyle = (tab: "overview" | "analytics" | "checkin" | "slots" | "menu") => ({
     padding: "0.5rem 1.25rem",
     borderRadius: "0.625rem",
     fontWeight: 600,
@@ -640,6 +642,10 @@ export default function StaffPage() {
             <Sliders size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
             Slot Management
           </button>
+          <button onClick={() => setActiveTab("menu")} style={tabStyle("menu")} id="tab-menu">
+            <UtensilsCrossed size={13} style={{ display: "inline", marginRight: "0.35rem" }} />
+            Menu Management
+          </button>
         </div>
 
         {/* Overview Tab */}
@@ -794,11 +800,21 @@ export default function StaffPage() {
                         {checkResult.message}
                       </p>
                       {checkResult.reservation && (
-                        <p style={{ color: "rgba(255,255,255,0.55)", fontSize: "0.8125rem", marginTop: "0.375rem" }}>
-                          {MEAL_LABEL[checkResult.reservation.meal]} ·{" "}
-                          {checkResult.reservation.startTime} – {checkResult.reservation.endTime} ·{" "}
-                          {checkResult.reservation.studentId}
-                        </p>
+                        <div style={{ color: "rgba(255,255,255,0.65)", fontSize: "0.8125rem", marginTop: "0.375rem" }}>
+                          <p style={{ margin: 0 }}>
+                            {MEAL_LABEL[checkResult.reservation.meal]} ·{" "}
+                            {checkResult.reservation.startTime} – {checkResult.reservation.endTime} ·{" "}
+                            {checkResult.reservation.studentId}
+                          </p>
+                          {checkResult.reservation.menuItemName && (
+                            <p
+                              data-testid="checkin-result-dish"
+                              style={{ margin: "0.25rem 0 0", color: "#a5b4fc", fontWeight: 600 }}
+                            >
+                              Dish: {checkResult.reservation.menuItemName}
+                            </p>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -856,6 +872,11 @@ export default function StaffPage() {
                         <p style={{ color: "rgba(255,255,255,0.4)", fontSize: "0.78rem", margin: "0.15rem 0 0", fontFamily: "monospace" }}>
                           {res.id} · {MEAL_LABEL[res.meal]} · {res.startTime}–{res.endTime}
                         </p>
+                        {res.menuItemName && (
+                          <p style={{ color: "#a5b4fc", fontSize: "0.78rem", margin: "0.2rem 0 0", fontWeight: 600 }}>
+                            Dish: {res.menuItemName}
+                          </p>
+                        )}
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: "0.625rem" }}>
                         <span
@@ -1161,6 +1182,8 @@ export default function StaffPage() {
             </div>
           </div>
         )}
+        {/* Menu Management Tab */}
+        {activeTab === "menu" && <StaffMenuManager />}
       </main>
     </div>
   );

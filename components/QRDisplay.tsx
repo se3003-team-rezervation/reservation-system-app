@@ -19,6 +19,7 @@ export default function QRDisplay({ reservation }: QRDisplayProps) {
     studentId: reservation.studentId,
     meal: reservation.meal,
     date: reservation.date,
+    ...(reservation.menuItemName ? { dish: reservation.menuItemName } : {}),
   });
 
   return (
@@ -103,6 +104,14 @@ export default function QRDisplay({ reservation }: QRDisplayProps) {
           label="Meal"
           value={MEAL_LABEL[reservation.meal]}
         />
+        {reservation.menuItemName && (
+          <DetailRow
+            icon={<UtensilsCrossed size={14} />}
+            label="Selected Dish"
+            value={reservation.menuItemName}
+            valueTestId="reservation-dish"
+          />
+        )}
         <DetailRow
           icon={<Clock size={14} />}
           label="Time Slot"

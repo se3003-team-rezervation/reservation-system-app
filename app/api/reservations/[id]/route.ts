@@ -80,6 +80,12 @@ export async function PATCH(
         if (slot && slot.booked > 0) {
           slot.booked -= 1;
         }
+        if (reservation.menuItemId) {
+          const menuItem = db.menuItems.find((m) => m.id === reservation.menuItemId);
+          if (menuItem && menuItem.reserved > 0) {
+            menuItem.reserved -= 1;
+          }
+        }
       }
       reservation.status = "cancelled";
       await saveDb();
@@ -204,11 +210,17 @@ export async function DELETE(
   }
 
   return await withSlotLock(reservation.slotId, async () => {
-    // Automatic quota release: decrement slot booking if reservation was active
+    // Automatic quota release: decrement BOTH slot booking and dish portion quota if active
     if (reservation.status === "active") {
       const slot = db.slots.find((s) => s.id === reservation.slotId);
       if (slot && slot.booked > 0) {
         slot.booked -= 1;
+      }
+      if (reservation.menuItemId) {
+        const menuItem = db.menuItems.find((m) => m.id === reservation.menuItemId);
+        if (menuItem && menuItem.reserved > 0) {
+          menuItem.reserved -= 1;
+        }
       }
     }
 
