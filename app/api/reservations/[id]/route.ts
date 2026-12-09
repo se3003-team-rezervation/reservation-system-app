@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { getAuthSession } from "../../../../lib/auth.ts";
 import {
   getDb,
   saveDb,
@@ -22,17 +23,86 @@ export async function PATCH(
   }
 
   const targetStatus = body.status ?? "checked-in";
+  const { student, isStaff } = getAuthSession(request);
 
-  // ─── PostgreSQL Transaction Flow ───────────────────────────────────────────
-  if (isPostgresConfigured()) {
-    if (targetStatus === "cancelled") {
-      const result = await pgCancelReservationTx(id);
+  if (targetStatus === "cancelled") {
+    if (!student && !isStaff) {
+      return Response.json(
+        { error: "Student authentication required" },
+        { status: 401 }
+      );
+    }
+    if (!student) {
+      return Response.json(
+        { error: "Forbidden: student role required to cancel a reservation" },
+        { status: 403 }
+      );
+    }
+
+    if (isPostgresConfigured()) {
+      const result = await pgCancelReservationTx(id, student.studentId);
       if (!result.success) {
         return Response.json({ error: result.error }, { status: result.status });
       }
       return Response.json(result.data);
     }
 
+    const normId = id.trim().toUpperCase();
+    const db = await getDb();
+    const reservation = db.reservations.find((r) => {
+      const rId = r.id.toUpperCase();
+      return (
+        rId === normId ||
+        rId === `RES${normId}` ||
+        (normId.length === 6 && rId.endsWith(normId))
+      );
+    });
+
+    if (!reservation) {
+      return Response.json({ error: "Reservation not found" }, { status: 404 });
+    }
+    if (reservation.studentId !== student.studentId) {
+      return Response.json(
+        { error: "Forbidden: you do not own this reservation" },
+        { status: 403 }
+      );
+    }
+    if (reservation.status === "cancelled") {
+      return Response.json(
+        { error: "Reservation is already cancelled" },
+        { status: 409 }
+      );
+    }
+
+    return await withSlotLock(reservation.slotId, async () => {
+      if (reservation.status === "active") {
+        const slot = db.slots.find((s) => s.id === reservation.slotId);
+        if (slot && slot.booked > 0) {
+          slot.booked -= 1;
+        }
+      }
+      reservation.status = "cancelled";
+      await saveDb();
+      return Response.json(reservation);
+    });
+  }
+
+  // ─── Check-in requires authenticated staff role ────────────────────────────
+  if (!student && !isStaff) {
+    return Response.json(
+      { error: "Staff authentication required" },
+      { status: 401 }
+    );
+  }
+  if (!isStaff) {
+    return Response.json(
+      { error: "Forbidden: staff role required for check-in" },
+      { status: 403 }
+    );
+  }
+
+  // ─── PostgreSQL Transaction Flow ───────────────────────────────────────────
+  if (isPostgresConfigured()) {
     const result = await pgCheckInReservationTx(id);
     if (!result.success) {
       return Response.json({ error: result.error }, { status: result.status });
@@ -56,24 +126,6 @@ export async function PATCH(
     return Response.json({ error: "Reservation not found" }, { status: 404 });
   }
 
-  if (targetStatus === "cancelled") {
-    if (reservation.status === "cancelled") {
-      return Response.json({ error: "Reservation is already cancelled" }, { status: 409 });
-    }
-
-    return await withSlotLock(reservation.slotId, async () => {
-      if (reservation.status === "active") {
-        const slot = db.slots.find((s) => s.id === reservation.slotId);
-        if (slot && slot.booked > 0) {
-          slot.booked -= 1;
-        }
-      }
-      reservation.status = "cancelled";
-      await saveDb();
-      return Response.json(reservation);
-    });
-  }
-
   if (reservation.status === "checked-in") {
     return Response.json({ error: "Already checked in" }, { status: 409 });
   }
@@ -88,14 +140,29 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const { student, isStaff } = getAuthSession(request);
+
+  if (!student && !isStaff) {
+    return Response.json(
+      { error: "Student authentication required" },
+      { status: 401 }
+    );
+  }
+  if (!student) {
+    return Response.json(
+      { error: "Forbidden: student role required to cancel a reservation" },
+      { status: 403 }
+    );
+  }
+
   const { id } = await params;
 
   // ─── PostgreSQL Transaction Flow ───────────────────────────────────────────
   if (isPostgresConfigured()) {
-    const result = await pgCancelReservationTx(id);
+    const result = await pgCancelReservationTx(id, student.studentId);
     if (!result.success) {
       return Response.json({ error: result.error }, { status: result.status });
     }
@@ -122,8 +189,18 @@ export async function DELETE(
     return Response.json({ error: "Reservation not found" }, { status: 404 });
   }
 
+  if (reservation.studentId !== student.studentId) {
+    return Response.json(
+      { error: "Forbidden: you do not own this reservation" },
+      { status: 403 }
+    );
+  }
+
   if (reservation.status === "cancelled") {
-    return Response.json({ error: "Reservation is already cancelled" }, { status: 409 });
+    return Response.json(
+      { error: "Reservation is already cancelled" },
+      { status: 409 }
+    );
   }
 
   return await withSlotLock(reservation.slotId, async () => {
@@ -147,33 +224,48 @@ export async function DELETE(
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const { student, isStaff } = getAuthSession(request);
+
+  if (!student && !isStaff) {
+    return Response.json(
+      { error: "Authentication required" },
+      { status: 401 }
+    );
+  }
+
   const { id } = await params;
 
   // ─── PostgreSQL Flow ───────────────────────────────────────────────────────
+  let reservation = null;
   if (isPostgresConfigured()) {
-    const reservation = await pgGetReservationById(id);
-    if (!reservation) {
-      return Response.json({ error: "Reservation not found" }, { status: 404 });
-    }
-    return Response.json(reservation);
+    reservation = await pgGetReservationById(id);
+  } else {
+    const normId = id.trim().toUpperCase();
+    const db = await getDb();
+    reservation =
+      db.reservations.find((r) => {
+        const rId = r.id.toUpperCase();
+        return (
+          rId === normId ||
+          rId === `RES${normId}` ||
+          (normId.length === 6 && rId.endsWith(normId))
+        );
+      }) ?? null;
   }
 
-  // ─── Non-Postgres Fallback Flow ────────────────────────────────────────────
-  const normId = id.trim().toUpperCase();
-  const db = await getDb();
-  const reservation = db.reservations.find((r) => {
-    const rId = r.id.toUpperCase();
-    return (
-      rId === normId ||
-      rId === `RES${normId}` ||
-      (normId.length === 6 && rId.endsWith(normId))
-    );
-  });
   if (!reservation) {
     return Response.json({ error: "Reservation not found" }, { status: 404 });
   }
+
+  if (!isStaff && reservation.studentId !== student?.studentId) {
+    return Response.json(
+      { error: "Forbidden: you do not own this reservation" },
+      { status: 403 }
+    );
+  }
+
   return Response.json(reservation);
 }

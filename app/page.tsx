@@ -1,61 +1,79 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import Navbar from "@/components/Navbar";
 import MealCard from "@/components/MealCard";
 import { Meal } from "@/lib/types";
-import { ArrowRight, Sparkles } from "lucide-react";
+import { ArrowRight, Sparkles, Lock, LogIn, UserCheck } from "lucide-react";
 
 const MEALS: Meal[] = ["breakfast", "lunch", "dinner"];
+
+interface StudentIdentity {
+  studentId: string;
+  studentName: string;
+}
 
 export default function HomePage() {
   const router = useRouter();
   const [selectedMeal, setSelectedMeal] = useState<Meal | null>(null);
-  const [studentName, setStudentName] = useState(() => {
-    if (typeof window === "undefined") return "";
-    try {
-      const saved = localStorage.getItem("dormdine_student");
-      if (saved) return JSON.parse(saved).name || "";
-    } catch {}
-    return "";
-  });
-  const [studentId, setStudentId] = useState(() => {
-    if (typeof window === "undefined") return "";
-    try {
-      const saved = localStorage.getItem("dormdine_student");
-      if (saved) return JSON.parse(saved).id || "";
-    } catch {}
-    return "";
-  });
+  const [student, setStudent] = useState<StudentIdentity | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    let active = true;
+    const loadSession = () => {
+      fetch("/api/auth/student")
+        .then((r) => r.json())
+        .then((data) => {
+          if (!active) return;
+          setStudent(data.authenticated ? data.student : null);
+          setAuthChecked(true);
+        })
+        .catch(() => {
+          if (!active) return;
+          setStudent(null);
+          setAuthChecked(true);
+        });
+    };
+
+    loadSession();
+    window.addEventListener("dormDineStudentAuthChange", loadSession);
+    return () => {
+      active = false;
+      window.removeEventListener("dormDineStudentAuthChange", loadSession);
+    };
+  }, []);
+
   function handleContinue() {
-    if (!studentName.trim()) { setError("Please enter your name."); return; }
-    if (!studentId.trim()) { setError("Please enter your Student ID."); return; }
-    if (!selectedMeal) { setError("Please select a meal."); return; }
+    if (!student) {
+      const target = selectedMeal ? `/reserve?meal=${selectedMeal}` : "/";
+      router.push(`/login?next=${encodeURIComponent(target)}`);
+      return;
+    }
+
+    if (!selectedMeal) {
+      setError("Please select a meal.");
+      return;
+    }
+
     setError("");
-    try {
-      localStorage.setItem(
-        "dormdine_student",
-        JSON.stringify({ name: studentName.trim(), id: studentId.trim().toUpperCase() })
-      );
-    } catch {}
-    router.push(
-      `/reserve?meal=${selectedMeal}&name=${encodeURIComponent(studentName.trim())}&sid=${encodeURIComponent(studentId.trim().toUpperCase())}`
-    );
+    router.push(`/reserve?meal=${selectedMeal}`);
   }
 
-  const inputStyle = {
+  const lockedInputStyle = {
     width: "100%",
     padding: "0.75rem 1rem",
     borderRadius: "0.875rem",
-    background: "rgba(255,255,255,0.07)",
-    border: "1px solid rgba(255,255,255,0.12)",
-    color: "white",
+    background: "rgba(255,255,255,0.04)",
+    border: "1px solid rgba(255,255,255,0.1)",
+    color: "rgba(255,255,255,0.85)",
     fontSize: "0.9375rem",
     outline: "none",
     boxSizing: "border-box" as const,
     fontFamily: "inherit",
+    cursor: "not-allowed",
   };
 
   return (
@@ -130,47 +148,118 @@ export default function HomePage() {
         {/* Form card */}
         <div
           className="glass animate-fade-up"
-          style={{ width: "100%", padding: "2rem 1.75rem", display: "flex", flexDirection: "column", gap: "1.5rem" }}
+          style={{
+            width: "100%",
+            padding: "2rem 1.75rem",
+            display: "flex",
+            flexDirection: "column",
+            gap: "1.5rem",
+          }}
         >
-          {/* Student info */}
-          <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-            <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: 0 }}>
-              Your Details
-            </h2>
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-              <div>
-                <label
-                  htmlFor="student-name"
-                  style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "block", marginBottom: "0.375rem" }}
+          {/* Student account identity */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.875rem" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+              <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: 0 }}>
+                Student Account
+              </h2>
+              {student && (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.35rem",
+                    padding: "0.25rem 0.65rem",
+                    borderRadius: "9999px",
+                    background: "rgba(16,185,129,0.15)",
+                    border: "1px solid rgba(16,185,129,0.3)",
+                    color: "#6ee7b7",
+                    fontSize: "0.75rem",
+                    fontWeight: 600,
+                  }}
                 >
-                  Full Name
-                </label>
-                <input
-                  id="student-name"
-                  type="text"
-                  placeholder="e.g. Ali Kaya"
-                  value={studentName}
-                  onChange={(e) => setStudentName(e.target.value)}
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="student-id"
-                  style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "block", marginBottom: "0.375rem" }}
-                >
-                  Student ID
-                </label>
-                <input
-                  id="student-id"
-                  type="text"
-                  placeholder="e.g. S202312345"
-                  value={studentId}
-                  onChange={(e) => setStudentId(e.target.value)}
-                  style={inputStyle}
-                />
-              </div>
+                  <UserCheck size={13} />
+                  Signed In · Identity Locked
+                </span>
+              )}
             </div>
+
+            {student ? (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem" }}>
+                <div>
+                  <label
+                    htmlFor="student-name"
+                    style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "flex", alignItems: "center", gap: "0.3rem", marginBottom: "0.375rem" }}
+                  >
+                    <Lock size={12} />
+                    Full Name
+                  </label>
+                  <input
+                    id="student-name"
+                    data-testid="locked-student-name"
+                    type="text"
+                    value={student.studentName}
+                    readOnly
+                    aria-readonly="true"
+                    style={lockedInputStyle}
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="student-id"
+                    style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "flex", alignItems: "center", gap: "0.3rem", marginBottom: "0.375rem" }}
+                  >
+                    <Lock size={12} />
+                    Student ID
+                  </label>
+                  <input
+                    id="student-id"
+                    data-testid="locked-student-id"
+                    type="text"
+                    value={student.studentId}
+                    readOnly
+                    aria-readonly="true"
+                    style={{ ...lockedInputStyle, fontFamily: "monospace", letterSpacing: "0.04em" }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div
+                style={{
+                  padding: "1rem 1.125rem",
+                  borderRadius: "0.875rem",
+                  background: "rgba(99,102,241,0.1)",
+                  border: "1px solid rgba(99,102,241,0.3)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: "0.875rem",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                  <Lock size={18} color="#a5b4fc" style={{ flexShrink: 0 }} />
+                  <div>
+                    <p style={{ margin: 0, color: "white", fontWeight: 600, fontSize: "0.9rem" }}>
+                      Student sign-in required
+                    </p>
+                    <p style={{ margin: "0.2rem 0 0", color: "rgba(255,255,255,0.55)", fontSize: "0.8rem" }}>
+                      {authChecked
+                        ? "Sign in with your pre-registered student account to book a meal slot."
+                        : "Checking student session…"}
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  href={selectedMeal ? `/login?next=${encodeURIComponent(`/reserve?meal=${selectedMeal}`)}` : "/login"}
+                  id="home-signin-btn"
+                  className="btn-secondary"
+                  style={{ textDecoration: "none", padding: "0.5rem 0.9rem", fontSize: "0.8125rem" }}
+                >
+                  <LogIn size={14} />
+                  Sign In
+                </Link>
+              </div>
+            )}
           </div>
 
           {/* Meal selection */}

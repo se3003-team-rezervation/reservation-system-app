@@ -10,46 +10,142 @@ process.env.DORMDINE_STORAGE = "file";
 process.env.DORM_DINE_STORE_PATH = path.join(testStoreDir, "test-dormdine.json");
 
 const { getDb, saveDb, resetDb } = await import("../lib/store.ts");
-const { GET: getReservations, POST: createReservation } = await import("../app/api/reservations/route.ts");
+const { createStudentSessionToken, STUDENT_SESSION_COOKIE, STAFF_SESSION_COOKIE } =
+  await import("../lib/auth.ts");
+const { GET: getReservations, POST: createReservation } = await import(
+  "../app/api/reservations/route.ts"
+);
 const {
   GET: getReservationById,
   PATCH: updateReservation,
   DELETE: deleteReservation,
 } = await import("../app/api/reservations/[id]/route.ts");
 
-test("Unit & Integration tests for /api/reservations routes", async (t) => {
-  await t.test("GET /api/reservations returns list of reservations", async () => {
+const STUDENT_1 = { role: "student", studentId: "S20260001", studentName: "Ayse Demir" };
+const STUDENT_2 = { role: "student", studentId: "S20260002", studentName: "Mehmet Kaya" };
+const DEMO_STUDENT = { role: "student", studentId: "S12345", studentName: "Demo Student" };
+
+function studentCookie(student) {
+  return `${STUDENT_SESSION_COOKIE}=${createStudentSessionToken(student)}`;
+}
+
+const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=authenticated`;
+
+test("Unit & Integration tests for /api/reservations routes (Auth, Ownership & Quotas)", async (t) => {
+  await t.test("unauthenticated requests are rejected with 401", async () => {
     await resetDb();
-    const res = await getReservations();
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.ok(Array.isArray(data));
-    assert.ok(data.length > 0);
+
+    const getRes = await getReservations(new Request("http://localhost/api/reservations"));
+    assert.equal(getRes.status, 401);
+
+    const postRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slotId: "l1", studentName: "Anon", studentId: "S0000" }),
+      })
+    );
+    assert.equal(postRes.status, 401);
+
+    const getByIdRes = await getReservationById(
+      new Request("http://localhost/api/reservations/RES001"),
+      { params: Promise.resolve({ id: "RES001" }) }
+    );
+    assert.equal(getByIdRes.status, 401);
+
+    const delRes = await deleteReservation(
+      new Request("http://localhost/api/reservations/RES001", { method: "DELETE" }),
+      { params: Promise.resolve({ id: "RES001" }) }
+    );
+    assert.equal(delRes.status, 401);
+
+    const patchRes = await updateReservation(
+      new Request("http://localhost/api/reservations/RES001", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: "RES001" }) }
+    );
+    assert.equal(patchRes.status, 401);
   });
 
-  await t.test("POST /api/reservations rejects missing required fields with 400", async () => {
+  await t.test("staff-only session receives 403 when attempting student reservation actions", async () => {
+    await resetDb();
+
+    const postRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: STAFF_COOKIE },
+        body: JSON.stringify({ slotId: "l1" }),
+      })
+    );
+    assert.equal(postRes.status, 403);
+
+    const mineRes = await getReservations(
+      new Request("http://localhost/api/reservations?mine=true", {
+        headers: { Cookie: STAFF_COOKIE },
+      })
+    );
+    assert.equal(mineRes.status, 403);
+
+    const delRes = await deleteReservation(
+      new Request("http://localhost/api/reservations/RES001", {
+        method: "DELETE",
+        headers: { Cookie: STAFF_COOKIE },
+      }),
+      { params: Promise.resolve({ id: "RES001" }) }
+    );
+    assert.equal(delRes.status, 403);
+  });
+
+  await t.test("GET /api/reservations returns all reservations for staff and only own for student", async () => {
+    await resetDb();
+
+    const staffRes = await getReservations(
+      new Request("http://localhost/api/reservations", {
+        headers: { Cookie: STAFF_COOKIE },
+      })
+    );
+    assert.equal(staffRes.status, 200);
+    const staffData = await staffRes.json();
+    assert.ok(Array.isArray(staffData));
+    assert.ok(staffData.some((r) => r.id === "RES001"));
+
+    // STUDENT_1 has no reservations yet; must NOT see RES001 belonging to S12345
+    const studentRes = await getReservations(
+      new Request("http://localhost/api/reservations", {
+        headers: { Cookie: studentCookie(STUDENT_1) },
+      })
+    );
+    assert.equal(studentRes.status, 200);
+    const studentData = await studentRes.json();
+    assert.equal(studentData.length, 0);
+  });
+
+  await t.test("POST /api/reservations rejects missing slotId with 400", async () => {
     await resetDb();
     const req = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ studentName: "Ali", studentId: "" }),
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
+      body: JSON.stringify({}),
     });
 
     const res = await createReservation(req);
     assert.equal(res.status, 400);
-    const data = await res.json();
-    assert.equal(data.error, "Missing required fields");
   });
 
   await t.test("POST /api/reservations returns 404 when slot does not exist", async () => {
     const req = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        studentName: "John Doe",
-        studentId: "S11111",
-        slotId: "nonexistent-slot-id",
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
+      body: JSON.stringify({ slotId: "nonexistent-slot-id" }),
     });
 
     const res = await createReservation(req);
@@ -67,12 +163,11 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
 
     const req = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        studentName: "John Doe",
-        studentId: "S22222",
-        slotId: slot.id,
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
+      body: JSON.stringify({ slotId: slot.id }),
     });
 
     const res = await createReservation(req);
@@ -84,19 +179,18 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
   await t.test("POST /api/reservations rejects overbooking when slot is full with 409", async () => {
     await resetDb();
     const db = await getDb();
-    const slot = db.slots.find((s) => s.id === "b3"); // b3 has capacity 30 and booked 30
+    const slot = db.slots.find((s) => s.id === "b3");
     assert.ok(slot);
     slot.booked = slot.capacity;
     await saveDb();
 
     const req = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        studentName: "Full Student",
-        studentId: "S33333",
-        slotId: slot.id,
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
+      body: JSON.stringify({ slotId: slot.id }),
     });
 
     const res = await createReservation(req);
@@ -105,7 +199,7 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
     assert.equal(data.error, "Slot is full");
   });
 
-  await t.test("POST /api/reservations creates reservation and increments slot booked count", async () => {
+  await t.test("POST /api/reservations derives owner strictly from server session (ignores spoofed body)", async () => {
     await resetDb();
     const db = await getDb();
     const slot = db.slots.find((s) => s.id === "l1");
@@ -116,10 +210,13 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
 
     const req = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
       body: JSON.stringify({
-        studentName: "Valid Student",
-        studentId: "S44444",
+        studentName: "Spoofed Attacker",
+        studentId: "S20260002",
         slotId: "l1",
       }),
     });
@@ -127,26 +224,24 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
     const res = await createReservation(req);
     assert.equal(res.status, 201);
     const data = await res.json();
-    assert.equal(data.studentName, "Valid Student");
-    assert.equal(data.studentId, "S44444");
+    assert.equal(data.studentName, STUDENT_1.studentName);
+    assert.equal(data.studentId, STUDENT_1.studentId);
     assert.equal(data.status, "active");
     assert.ok(data.id.startsWith("RES"));
 
-    // Check slot booking incremented
     const updatedDb = await getDb();
     const updatedSlot = updatedDb.slots.find((s) => s.id === "l1");
     assert.equal(updatedSlot.booked, initialBooked + 1);
   });
 
-  await t.test("POST /api/reservations rejects duplicate active reservation for same student/meal", async () => {
+  await t.test("POST /api/reservations rejects second active reservation for same student/meal with 409", async () => {
     const reqDuplicate = new Request("http://localhost/api/reservations", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        studentName: "Valid Student",
-        studentId: "S44444",
-        slotId: "l2", // another lunch slot on same date
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: studentCookie(STUDENT_1),
+      },
+      body: JSON.stringify({ slotId: "l2" }),
     });
 
     const res = await createReservation(reqDuplicate);
@@ -155,87 +250,155 @@ test("Unit & Integration tests for /api/reservations routes", async (t) => {
     assert.equal(data.error, "You already have a reservation for this meal");
   });
 
-  await t.test("PATCH /api/reservations/[id] checks in student", async () => {
+  await t.test("another student cannot view (GET) or cancel (DELETE) someone else's reservation (403)", async () => {
     const db = await getDb();
-    const reservation = db.reservations.find((r) => r.studentId === "S44444");
+    const s1Res = db.reservations.find((r) => r.studentId === STUDENT_1.studentId);
+    assert.ok(s1Res);
+
+    // STUDENT_2 tries to read STUDENT_1's reservation
+    const getOther = await getReservationById(
+      new Request(`http://localhost/api/reservations/${s1Res.id}`, {
+        headers: { Cookie: studentCookie(STUDENT_2) },
+      }),
+      { params: Promise.resolve({ id: s1Res.id }) }
+    );
+    assert.equal(getOther.status, 403);
+
+    // STUDENT_2 tries to cancel STUDENT_1's reservation
+    const delOther = await deleteReservation(
+      new Request(`http://localhost/api/reservations/${s1Res.id}`, {
+        method: "DELETE",
+        headers: { Cookie: studentCookie(STUDENT_2) },
+      }),
+      { params: Promise.resolve({ id: s1Res.id }) }
+    );
+    assert.equal(delOther.status, 403);
+
+    // Owner STUDENT_1 CAN read their own reservation
+    const getOwn = await getReservationById(
+      new Request(`http://localhost/api/reservations/${s1Res.id}`, {
+        headers: { Cookie: studentCookie(STUDENT_1) },
+      }),
+      { params: Promise.resolve({ id: s1Res.id }) }
+    );
+    assert.equal(getOwn.status, 200);
+  });
+
+  await t.test("PATCH /api/reservations/[id] requires staff role (student gets 403, staff checks in)", async () => {
+    const db = await getDb();
+    const reservation = db.reservations.find((r) => r.studentId === STUDENT_1.studentId);
     assert.ok(reservation);
 
-    const req = new Request(`http://localhost/api/reservations/${reservation.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "checked-in" }),
-    });
+    // Student cannot check in
+    const studentPatch = await updateReservation(
+      new Request(`http://localhost/api/reservations/${reservation.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: studentCookie(STUDENT_1),
+        },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: reservation.id }) }
+    );
+    assert.equal(studentPatch.status, 403);
 
-    const res = await updateReservation(req, {
-      params: Promise.resolve({ id: reservation.id }),
-    });
-    assert.equal(res.status, 200);
-    const data = await res.json();
+    // Staff checks in successfully
+    const staffPatch = await updateReservation(
+      new Request(`http://localhost/api/reservations/${reservation.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: STAFF_COOKIE,
+        },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: reservation.id }) }
+    );
+    assert.equal(staffPatch.status, 200);
+    const data = await staffPatch.json();
     assert.equal(data.status, "checked-in");
 
-    // Second check-in attempt should return 409
-    const secondReq = new Request(`http://localhost/api/reservations/${reservation.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "checked-in" }),
-    });
-    const secondRes = await updateReservation(secondReq, {
-      params: Promise.resolve({ id: reservation.id }),
-    });
+    // Second check-in attempt returns 409
+    const secondRes = await updateReservation(
+      new Request(`http://localhost/api/reservations/${reservation.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: STAFF_COOKIE,
+        },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: reservation.id }) }
+    );
     assert.equal(secondRes.status, 409);
   });
 
-  await t.test("DELETE /api/reservations/[id] cancels reservation and releases quota", async () => {
+  await t.test("owner can cancel reservation, release quota, and rebook the same meal", async () => {
     await resetDb();
-    const db = await getDb();
-    const slot = db.slots.find((s) => s.id === "d1");
-    slot.booked = 10;
-    const testRes = {
-      id: "RESTEST99",
-      studentName: "Cancel Candidate",
-      studentId: "S55555",
-      slotId: "d1",
-      meal: "dinner",
-      startTime: "17:30",
-      endTime: "18:00",
-      date: new Date().toISOString().split("T")[0],
-      status: "active",
-      createdAt: new Date().toISOString(),
-    };
-    db.reservations.push(testRes);
-    await saveDb();
+    const createRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: studentCookie(STUDENT_2),
+        },
+        body: JSON.stringify({ slotId: "d1" }),
+      })
+    );
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
 
-    const req = new Request("http://localhost/api/reservations/RESTEST99", {
-      method: "DELETE",
-    });
+    const dbAfterBook = await getDb();
+    const bookedAfterCreate = dbAfterBook.slots.find((s) => s.id === "d1").booked;
 
-    const res = await deleteReservation(req, {
-      params: Promise.resolve({ id: "RESTEST99" }),
-    });
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.equal(data.success, true);
-    assert.equal(data.reservation.status, "cancelled");
+    const delRes = await deleteReservation(
+      new Request(`http://localhost/api/reservations/${created.id}`, {
+        method: "DELETE",
+        headers: { Cookie: studentCookie(STUDENT_2) },
+      }),
+      { params: Promise.resolve({ id: created.id }) }
+    );
+    assert.equal(delRes.status, 200);
+    const delData = await delRes.json();
+    assert.equal(delData.success, true);
+    assert.equal(delData.reservation.status, "cancelled");
 
-    // Verify slot quota was released
-    const updatedDb = await getDb();
-    const updatedSlot = updatedDb.slots.find((s) => s.id === "d1");
-    assert.equal(updatedSlot.booked, 9);
+    const dbAfterCancel = await getDb();
+    assert.equal(dbAfterCancel.slots.find((s) => s.id === "d1").booked, bookedAfterCreate - 1);
+
+    // Student can rebook the same meal after valid cancellation
+    const rebookRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: studentCookie(STUDENT_2),
+        },
+        body: JSON.stringify({ slotId: "d3" }),
+      })
+    );
+    assert.equal(rebookRes.status, 201);
   });
 
-  await t.test("GET /api/reservations/[id] returns reservation or 404", async () => {
-    // Existing reservation
-    const resFound = await getReservationById(new Request("http://localhost"), {
-      params: Promise.resolve({ id: "RES001" }),
-    });
+  await t.test("GET /api/reservations/[id] returns owner reservation or 404", async () => {
+    await resetDb();
+    const resFound = await getReservationById(
+      new Request("http://localhost/api/reservations/RES001", {
+        headers: { Cookie: studentCookie(DEMO_STUDENT) },
+      }),
+      { params: Promise.resolve({ id: "RES001" }) }
+    );
     assert.equal(resFound.status, 200);
     const dataFound = await resFound.json();
     assert.equal(dataFound.id, "RES001");
 
-    // Non-existent reservation
-    const resNotFound = await getReservationById(new Request("http://localhost"), {
-      params: Promise.resolve({ id: "NONEXISTENT999" }),
-    });
+    const resNotFound = await getReservationById(
+      new Request("http://localhost/api/reservations/NONEXISTENT999", {
+        headers: { Cookie: STAFF_COOKIE },
+      }),
+      { params: Promise.resolve({ id: "NONEXISTENT999" }) }
+    );
     assert.equal(resNotFound.status, 404);
   });
 });
