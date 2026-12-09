@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getAuthSession } from "../../../lib/auth.ts";
-import { generateMenuItemId, getTodayDateString } from "../../../lib/mockStore.ts";
+import { generateMenuItemId } from "../../../lib/mockStore.ts";
+import { getIstanbulToday } from "../../../lib/time.ts";
 import {
   getDb,
   saveDb,
@@ -31,7 +32,7 @@ export async function GET(request: NextRequest) {
     }
 
     const meal = (mealParam as Meal | null) ?? undefined;
-    const date = dateParam || (includeUnavailable ? undefined : getTodayDateString());
+    const date = dateParam || (includeUnavailable ? undefined : getIstanbulToday());
 
     if (isPostgresConfigured()) {
       const items = await pgGetMenuItems({
@@ -56,10 +57,11 @@ export async function GET(request: NextRequest) {
 
     return Response.json(items);
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to load menu items";
     console.error("[GET /api/menu] Error:", err);
-    return Response.json({ error: message }, { status: 500 });
+    return Response.json(
+      { error: "Unable to load menu items right now. Please try again." },
+      { status: 500 }
+    );
   }
 }
 
@@ -92,7 +94,7 @@ export async function POST(request: NextRequest) {
   const date =
     typeof body.date === "string" && body.date.trim()
       ? body.date.trim()
-      : getTodayDateString();
+      : getIstanbulToday();
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const quota = Number(body.quota);
   const available = typeof body.available === "boolean" ? body.available : true;
@@ -143,9 +145,10 @@ export async function POST(request: NextRequest) {
     await saveDb();
     return Response.json(newItem, { status: 201 });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to save menu item";
     console.error("[POST /api/menu] Error:", err);
-    return Response.json({ error: message }, { status: 500 });
+    return Response.json(
+      { error: "Unable to save menu item right now. Please try again." },
+      { status: 500 }
+    );
   }
 }

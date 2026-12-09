@@ -24,7 +24,7 @@ export default function HomePage() {
   useEffect(() => {
     let active = true;
     const loadSession = () => {
-      fetch("/api/auth/student")
+      fetch("/api/auth/student", { cache: "no-store" })
         .then((r) => r.json())
         .then((data) => {
           if (!active) return;
@@ -54,7 +54,7 @@ export default function HomePage() {
     }
 
     if (!selectedMeal) {
-      setError("Please select a meal.");
+      setError("Please select a meal before continuing.");
       return;
     }
 
@@ -66,9 +66,9 @@ export default function HomePage() {
     width: "100%",
     padding: "0.75rem 1rem",
     borderRadius: "0.875rem",
-    background: "rgba(255,255,255,0.04)",
-    border: "1px solid rgba(255,255,255,0.1)",
-    color: "rgba(255,255,255,0.85)",
+    background: "rgba(255,255,255,0.06)",
+    border: "1px solid rgba(255,255,255,0.16)",
+    color: "#f8fafc",
     fontSize: "0.9375rem",
     outline: "none",
     boxSizing: "border-box" as const,
@@ -80,42 +80,24 @@ export default function HomePage() {
     <div style={{ minHeight: "100dvh", display: "flex", flexDirection: "column" }}>
       <Navbar />
 
-      <main
-        style={{
-          flex: 1,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          padding: "2rem 1.25rem 4rem",
-          maxWidth: 680,
-          margin: "0 auto",
-          width: "100%",
-        }}
-      >
+      <main className="flex-1 flex flex-col items-center px-3.5 sm:px-5 pt-6 sm:pt-8 pb-16 max-w-[680px] mx-auto w-full">
         {/* Hero */}
-        <div style={{ textAlign: "center", marginBottom: "2.5rem" }} className="animate-fade-up">
+        <div className="text-center mb-7 sm:mb-9 animate-fade-up w-full">
           <div
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-semibold mb-4"
             style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.4rem",
-              padding: "0.375rem 1rem",
-              borderRadius: 9999,
-              background: "rgba(99,102,241,0.2)",
-              border: "1px solid rgba(99,102,241,0.35)",
-              color: "#a5b4fc",
-              fontSize: "0.8125rem",
-              fontWeight: 600,
-              marginBottom: "1.25rem",
+              background: "rgba(99,102,241,0.24)",
+              border: "1px solid rgba(129,140,248,0.45)",
+              color: "#e0e7ff",
             }}
           >
-            <Sparkles size={13} />
-            Skip the queue · Reserve your seat
+            <Sparkles size={13} aria-hidden="true" />
+            <span>Skip the queue · Reserve your seat</span>
           </div>
           <h1
             style={{
               fontWeight: 800,
-              fontSize: "clamp(1.875rem, 5vw, 2.75rem)",
+              fontSize: "clamp(1.75rem, 6vw, 2.75rem)",
               lineHeight: 1.15,
               color: "white",
               margin: 0,
@@ -126,7 +108,7 @@ export default function HomePage() {
             <br />
             <span
               style={{
-                background: "linear-gradient(90deg, #818cf8, #6366f1, #a78bfa)",
+                background: "linear-gradient(90deg, #a5b4fc, #818cf8, #c4b5fd)",
                 WebkitBackgroundClip: "text",
                 WebkitTextFillColor: "transparent",
               }}
@@ -136,61 +118,41 @@ export default function HomePage() {
           </h1>
           <p
             style={{
-              color: "rgba(255,255,255,0.5)",
-              fontSize: "1rem",
-              marginTop: "0.875rem",
+              color: "var(--text-secondary)",
+              fontSize: "0.95rem",
+              marginTop: "0.75rem",
+              marginBottom: 0,
             }}
           >
-            Reserve a slot, get your QR code, and walk in hassle-free.
+            Reserve a slot, choose your meal option, get your QR code, and walk in hassle-free.
           </p>
         </div>
 
         {/* Form card */}
-        <div
-          className="glass animate-fade-up"
-          style={{
-            width: "100%",
-            padding: "2rem 1.75rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "1.5rem",
-          }}
-        >
+        <div className="glass animate-fade-up w-full p-4 sm:p-7 flex flex-col gap-6">
           {/* Student account identity */}
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.875rem" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
-              <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: 0 }}>
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h2 className="font-bold text-base text-white m-0">
                 Student Account
               </h2>
               {student && (
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.35rem",
-                    padding: "0.25rem 0.65rem",
-                    borderRadius: "9999px",
-                    background: "rgba(16,185,129,0.15)",
-                    border: "1px solid rgba(16,185,129,0.3)",
-                    color: "#6ee7b7",
-                    fontSize: "0.75rem",
-                    fontWeight: 600,
-                  }}
-                >
-                  <UserCheck size={13} />
+                <span className="badge badge-active">
+                  <UserCheck size={13} aria-hidden="true" />
                   Signed In · Identity Locked
                 </span>
               )}
             </div>
 
             {student ? (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem" }}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
                     htmlFor="student-name"
-                    style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "flex", alignItems: "center", gap: "0.3rem", marginBottom: "0.375rem" }}
+                    className="text-xs flex items-center gap-1.5 mb-1.5"
+                    style={{ color: "var(--text-secondary)" }}
                   >
-                    <Lock size={12} />
+                    <Lock size={12} aria-hidden="true" />
                     Full Name
                   </label>
                   <input
@@ -206,9 +168,10 @@ export default function HomePage() {
                 <div>
                   <label
                     htmlFor="student-id"
-                    style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", display: "flex", alignItems: "center", gap: "0.3rem", marginBottom: "0.375rem" }}
+                    className="text-xs flex items-center gap-1.5 mb-1.5"
+                    style={{ color: "var(--text-secondary)" }}
                   >
-                    <Lock size={12} />
+                    <Lock size={12} aria-hidden="true" />
                     Student ID
                   </label>
                   <input
@@ -224,25 +187,19 @@ export default function HomePage() {
               </div>
             ) : (
               <div
+                className="p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 style={{
-                  padding: "1rem 1.125rem",
-                  borderRadius: "0.875rem",
-                  background: "rgba(99,102,241,0.1)",
-                  border: "1px solid rgba(99,102,241,0.3)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: "0.875rem",
+                  background: "rgba(99,102,241,0.14)",
+                  border: "1px solid rgba(129,140,248,0.38)",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                  <Lock size={18} color="#a5b4fc" style={{ flexShrink: 0 }} />
+                <div className="flex items-start gap-3">
+                  <Lock size={18} color="#c7d2fe" className="shrink-0 mt-0.5" aria-hidden="true" />
                   <div>
-                    <p style={{ margin: 0, color: "white", fontWeight: 600, fontSize: "0.9rem" }}>
+                    <p className="m-0 text-white font-semibold text-sm">
                       Student sign-in required
                     </p>
-                    <p style={{ margin: "0.2rem 0 0", color: "rgba(255,255,255,0.55)", fontSize: "0.8rem" }}>
+                    <p className="mt-1 mb-0 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                       {authChecked
                         ? "Sign in with your pre-registered student account to book a meal slot."
                         : "Checking student session…"}
@@ -252,62 +209,52 @@ export default function HomePage() {
                 <Link
                   href={selectedMeal ? `/login?next=${encodeURIComponent(`/reserve?meal=${selectedMeal}`)}` : "/login"}
                   id="home-signin-btn"
-                  className="btn-secondary"
-                  style={{ textDecoration: "none", padding: "0.5rem 0.9rem", fontSize: "0.8125rem" }}
+                  className="btn-secondary touch-target justify-center no-underline px-4 py-2 text-sm shrink-0"
                 >
-                  <LogIn size={14} />
+                  <LogIn size={15} aria-hidden="true" />
                   Sign In
                 </Link>
               </div>
             )}
           </div>
 
-          {/* Meal selection */}
+          {/* Meal selection: single column on phones, 3 columns on >= sm */}
           <div>
-            <h2 style={{ fontWeight: 700, fontSize: "1rem", color: "rgba(255,255,255,0.85)", margin: "0 0 0.875rem" }}>
+            <h2 className="font-bold text-base text-white mt-0 mb-3">
               Select Meal
             </h2>
             <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(3, 1fr)",
-                gap: "0.75rem",
-              }}
+              data-testid="meal-cards-grid"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-3"
             >
               {MEALS.map((m) => (
                 <MealCard
                   key={m}
                   meal={m}
                   selected={selectedMeal === m}
-                  onClick={() => setSelectedMeal(m)}
+                  onClick={() => {
+                    setSelectedMeal(m);
+                    setError("");
+                  }}
                 />
               ))}
             </div>
           </div>
 
           {error && (
-            <div
-              style={{
-                padding: "0.75rem 1rem",
-                borderRadius: "0.75rem",
-                background: "rgba(244,63,94,0.15)",
-                border: "1px solid rgba(244,63,94,0.3)",
-                color: "#fda4af",
-                fontSize: "0.875rem",
-              }}
-            >
+            <div role="alert" className="alert-error">
               {error}
             </div>
           )}
 
           <button
-            className="btn-primary"
+            type="button"
+            className="btn-primary touch-target w-full sm:w-auto sm:self-end justify-center"
             onClick={handleContinue}
             id="continue-to-slots"
-            style={{ alignSelf: "flex-end" }}
           >
             Choose Time Slot
-            <ArrowRight size={16} />
+            <ArrowRight size={16} aria-hidden="true" />
           </button>
         </div>
       </main>

@@ -7,8 +7,8 @@ export default function Footer() {
   return (
     <footer
       style={{
-        borderTop: "1px solid rgba(255,255,255,0.07)",
-        padding: "1.5rem 1.25rem",
+        borderTop: "1px solid rgba(255,255,255,0.1)",
+        padding: "1.5rem 1rem",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
@@ -17,6 +17,7 @@ export default function Footer() {
         maxWidth: 1100,
         margin: "0 auto",
         width: "100%",
+        boxSizing: "border-box",
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
@@ -33,7 +34,7 @@ export default function Footer() {
         >
           <UtensilsCrossed size={13} color="white" />
         </div>
-        <span style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.8125rem" }}>
+        <span style={{ color: "rgba(226,232,240,0.72)", fontSize: "0.8125rem" }}>
           © {YEAR} DormDine — SE3003 Group Project
         </span>
       </div>
@@ -46,7 +47,7 @@ export default function Footer() {
           display: "flex",
           alignItems: "center",
           gap: "0.375rem",
-          color: "rgba(255,255,255,0.3)",
+          color: "rgba(226,232,240,0.72)",
           fontSize: "0.8125rem",
           textDecoration: "none",
           transition: "color 0.2s ease",

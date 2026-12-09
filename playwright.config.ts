@@ -4,7 +4,11 @@ const PORT = Number(process.env.PLAYWRIGHT_PORT || 3210);
 const BASE_URL = process.env.PLAYWRIGHT_BASE_URL || `http://127.0.0.1:${PORT}`;
 const DATABASE_URL =
   process.env.DATABASE_URL || "postgresql://localhost:5432/dormdine_test";
-const STAFF_PIN = process.env.STAFF_PIN || "1234";
+const STAFF_PIN = process.env.STAFF_PIN || "8426";
+const SESSION_SECRET =
+  process.env.SESSION_SECRET || "dormdine-playwright-session-secret-2026";
+const TEST_NOW_ISO =
+  process.env.DORMDINE_NOW_ISO || "2026-12-10T10:00:00+03:00";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -35,6 +39,9 @@ export default defineConfig({
           DATABASE_URL,
           DORMDINE_STORAGE: "postgres",
           STAFF_PIN,
+          SESSION_SECRET,
+          DORMDINE_ALLOW_TEST_CLOCK: "1",
+          DORMDINE_NOW_ISO: TEST_NOW_ISO,
         },
       },
 });

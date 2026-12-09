@@ -4,14 +4,20 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 
-// Configure isolated store path for test
+// Configure isolated store path and deterministic Europe/Istanbul clock for test
 const testStoreDir = await fs.mkdtemp(path.join(os.tmpdir(), "dormdine-api-test-"));
 process.env.DORMDINE_STORAGE = "file";
 process.env.DORM_DINE_STORE_PATH = path.join(testStoreDir, "test-dormdine.json");
+process.env.DORMDINE_ALLOW_TEST_CLOCK = "1";
+process.env.DORMDINE_NOW_ISO = "2026-12-10T06:30:00+03:00";
 
 const { getDb, saveDb, resetDb } = await import("../lib/store.ts");
-const { createStudentSessionToken, STUDENT_SESSION_COOKIE, STAFF_SESSION_COOKIE } =
-  await import("../lib/auth.ts");
+const {
+  createStudentSessionToken,
+  createStaffSessionToken,
+  STUDENT_SESSION_COOKIE,
+  STAFF_SESSION_COOKIE,
+} = await import("../lib/auth.ts");
 const { GET: getReservations, POST: createReservation } = await import(
   "../app/api/reservations/route.ts"
 );
@@ -20,6 +26,10 @@ const {
   PATCH: updateReservation,
   DELETE: deleteReservation,
 } = await import("../app/api/reservations/[id]/route.ts");
+const { POST: createSlot } = await import("../app/api/slots/route.ts");
+const { PATCH: updateSlot, DELETE: deleteSlot } = await import(
+  "../app/api/slots/[id]/route.ts"
+);
 
 const STUDENT_1 = { role: "student", studentId: "S20260001", studentName: "Ayse Demir" };
 const STUDENT_2 = { role: "student", studentId: "S20260002", studentName: "Mehmet Kaya" };
@@ -29,7 +39,7 @@ function studentCookie(student) {
   return `${STUDENT_SESSION_COOKIE}=${createStudentSessionToken(student)}`;
 }
 
-const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=authenticated`;
+const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=${createStaffSessionToken()}`;
 
 test("Unit & Integration tests for /api/reservations routes (Auth, Ownership, Menu & Quotas)", async (t) => {
   await t.test("unauthenticated requests are rejected with 401", async () => {
@@ -455,5 +465,153 @@ test("Unit & Integration tests for /api/reservations routes (Auth, Ownership, Me
       { params: Promise.resolve({ id: "NONEXISTENT999" }) }
     );
     assert.equal(resNotFound.status, 404);
+  });
+
+  await t.test("time boundaries (Europe/Istanbul): past slot rejected, exact endTime blocks cancel/check-in, checked-in cancel blocked", async () => {
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T09:00:00+03:00";
+    await resetDb();
+    const db = await getDb();
+    const b4 = db.slots.find((s) => s.id === "b4"); // 08:30–09:00
+    const bDish = db.menuItems.find((m) => m.id === "m_b1");
+    const bookedBefore = b4.booked;
+    const dishBefore = bDish.reserved;
+
+    // 1. Booking past/ended slot at exact 09:00 endTime rejected with 400 (no quota mutation)
+    const pastBookRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: studentCookie(STUDENT_1) },
+        body: JSON.stringify({ slotId: "b4", menuItemId: "m_b1", date: "2026-12-10" }),
+      })
+    );
+    assert.equal(pastBookRes.status, 400);
+    assert.equal((await pastBookRes.json()).error, "This time slot has already ended");
+    assert.equal((await getDb()).slots.find((s) => s.id === "b4").booked, bookedBefore);
+    assert.equal((await getDb()).menuItems.find((m) => m.id === "m_b1").reserved, dishBefore);
+
+    // 2. Book upcoming lunch slot l1 (11:30–12:00) at 11:59 -> cancel rejected at 12:00 boundary
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T11:59:00+03:00";
+    const okBookRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: studentCookie(STUDENT_1) },
+        body: JSON.stringify({ slotId: "l1", menuItemId: "m_l1", date: "2026-12-10" }),
+      })
+    );
+    assert.equal(okBookRes.status, 201);
+    const created = await okBookRes.json();
+
+    // Advance clock to exact endTime (12:00) -> cancel rejected with 400
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T12:00:00+03:00";
+    const expiredCancel = await deleteReservation(
+      new Request(`http://localhost/api/reservations/${created.id}`, {
+        method: "DELETE",
+        headers: { Cookie: studentCookie(STUDENT_1) },
+      }),
+      { params: Promise.resolve({ id: created.id }) }
+    );
+    assert.equal(expiredCancel.status, 400);
+    assert.equal(
+      (await expiredCancel.json()).error,
+      "Cannot cancel a reservation after its time slot has ended"
+    );
+
+    // 3. Rewind to 11:59 -> check in -> cancel checked-in rejected with 409
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T11:59:00+03:00";
+    const ciRes = await updateReservation(
+      new Request(`http://localhost/api/reservations/${created.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: STAFF_COOKIE },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: created.id }) }
+    );
+    assert.equal(ciRes.status, 200);
+
+    const cancelCheckedIn = await deleteReservation(
+      new Request(`http://localhost/api/reservations/${created.id}`, {
+        method: "DELETE",
+        headers: { Cookie: studentCookie(STUDENT_1) },
+      }),
+      { params: Promise.resolve({ id: created.id }) }
+    );
+    assert.equal(cancelCheckedIn.status, 409);
+    assert.equal((await cancelCheckedIn.json()).error, "Cannot cancel a checked-in reservation");
+
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T06:30:00+03:00";
+  });
+
+  await t.test("slot management endpoints require signed staff session (401 unauth, 403 student, 201/200 staff)", async () => {
+    await resetDb();
+
+    const unauthCreate = await createSlot(
+      new Request("http://localhost/api/slots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ meal: "dinner", startTime: "19:30", endTime: "20:00", capacity: 20 }),
+      })
+    );
+    assert.equal(unauthCreate.status, 401);
+
+    const studentCreate = await createSlot(
+      new Request("http://localhost/api/slots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: studentCookie(STUDENT_1) },
+        body: JSON.stringify({ meal: "dinner", startTime: "19:30", endTime: "20:00", capacity: 20 }),
+      })
+    );
+    assert.equal(studentCreate.status, 403);
+
+    const studentPatch = await updateSlot(
+      new Request("http://localhost/api/slots/l1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: studentCookie(STUDENT_1) },
+        body: JSON.stringify({ disabled: true }),
+      }),
+      { params: Promise.resolve({ id: "l1" }) }
+    );
+    assert.equal(studentPatch.status, 403);
+
+    const studentDelete = await deleteSlot(
+      new Request("http://localhost/api/slots/l1", {
+        method: "DELETE",
+        headers: { Cookie: studentCookie(STUDENT_1) },
+      }),
+      { params: Promise.resolve({ id: "l1" }) }
+    );
+    assert.equal(studentDelete.status, 403);
+
+    // Forged legacy cookie must also fail with 401
+    const forgedCreate = await createSlot(
+      new Request("http://localhost/api/slots", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${STAFF_SESSION_COOKIE}=authenticated`,
+        },
+        body: JSON.stringify({ meal: "dinner", startTime: "19:30", endTime: "20:00", capacity: 20 }),
+      })
+    );
+    assert.equal(forgedCreate.status, 401);
+
+    // Signed staff cookie succeeds
+    const staffCreate = await createSlot(
+      new Request("http://localhost/api/slots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: STAFF_COOKIE },
+        body: JSON.stringify({ meal: "dinner", startTime: "19:30", endTime: "20:00", capacity: 20 }),
+      })
+    );
+    assert.equal(staffCreate.status, 201);
+    const createdSlot = await staffCreate.json();
+
+    const staffDelete = await deleteSlot(
+      new Request(`http://localhost/api/slots/${createdSlot.id}`, {
+        method: "DELETE",
+        headers: { Cookie: STAFF_COOKIE },
+      }),
+      { params: Promise.resolve({ id: createdSlot.id }) }
+    );
+    assert.equal(staffDelete.status, 200);
   });
 });

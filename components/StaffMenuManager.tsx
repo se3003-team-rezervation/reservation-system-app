@@ -1,6 +1,8 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import type { Meal, MenuItem } from "@/lib/types";
+import { getIstanbulToday } from "@/lib/time";
+import { parseApiResponse } from "@/lib/clientUtils";
 import {
   Plus,
   Power,
@@ -17,45 +19,12 @@ const MEAL_LABEL: Record<Meal, string> = {
   dinner: "🌙 Dinner",
 };
 
-function todayString(): string {
-  return new Date().toISOString().split("T")[0];
+interface StaffMenuManagerProps {
+  defaultDate?: string;
 }
 
-async function parseApiResponse<T>(
-  res: Response,
-  fallbackMessage: string
-): Promise<{ ok: boolean; data: T | null; error?: string }> {
-  const rawText = await res.text();
-  let parsed: unknown = null;
-  if (rawText) {
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (res.ok) {
-    return { ok: true, data: parsed as T };
-  }
-
-  const serverError =
-    parsed &&
-    typeof parsed === "object" &&
-    "error" in parsed &&
-    typeof (parsed as { error?: unknown }).error === "string"
-      ? (parsed as { error: string }).error
-      : null;
-
-  const errorMessage = serverError
-    ? `${serverError} (HTTP ${res.status})`
-    : `${fallbackMessage} (HTTP ${res.status})`;
-
-  return { ok: false, data: null, error: errorMessage };
-}
-
-export default function StaffMenuManager() {
-  const [selectedDate, setSelectedDate] = useState<string>(todayString);
+export default function StaffMenuManager({ defaultDate }: StaffMenuManagerProps) {
+  const [selectedDate, setSelectedDate] = useState<string>(() => defaultDate || getIstanbulToday());
   const [items, setItems] = useState<MenuItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -82,16 +51,20 @@ export default function StaffMenuManager() {
     async (date: string) => {
       setLoading(true);
       try {
-        const res = await fetch(`/api/menu?all=true&date=${encodeURIComponent(date)}`);
+        const res = await fetch(`/api/menu?all=true&date=${encodeURIComponent(date)}`, {
+          cache: "no-store",
+        });
         const parsed = await parseApiResponse<MenuItem[]>(res, "Failed to load menu items");
         if (parsed.ok && Array.isArray(parsed.data)) {
           applyMenuData(parsed.data);
         } else if (parsed.error) {
           setFeedback({ text: parsed.error, error: true });
         }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : "Could not reach server";
-        setFeedback({ text: `Network error loading menu: ${detail}`, error: true });
+      } catch {
+        setFeedback({
+          text: "Unable to connect to the server while loading menu items.",
+          error: true,
+        });
       } finally {
         setLoading(false);
       }
@@ -101,7 +74,9 @@ export default function StaffMenuManager() {
 
   useEffect(() => {
     let active = true;
-    fetch(`/api/menu?all=true&date=${encodeURIComponent(selectedDate)}`)
+    fetch(`/api/menu?all=true&date=${encodeURIComponent(selectedDate)}`, {
+      cache: "no-store",
+    })
       .then((res) => parseApiResponse<MenuItem[]>(res, "Failed to load menu items"))
       .then((parsed) => {
         if (!active) return;
@@ -111,10 +86,12 @@ export default function StaffMenuManager() {
           setFeedback({ text: parsed.error, error: true });
         }
       })
-      .catch((err) => {
+      .catch(() => {
         if (!active) return;
-        const detail = err instanceof Error ? err.message : "Could not reach server";
-        setFeedback({ text: `Network error loading menu: ${detail}`, error: true });
+        setFeedback({
+          text: "Unable to connect to the server while loading menu items.",
+          error: true,
+        });
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -153,9 +130,11 @@ export default function StaffMenuManager() {
         setFeedback({ text: `Added "${parsed.data.name}" for ${MEAL_LABEL[newMeal]} (${selectedDate}).` });
         await fetchMenu(selectedDate);
       }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : "Could not reach server";
-      setFeedback({ text: `Network error adding dish: ${detail}`, error: true });
+    } catch {
+      setFeedback({
+        text: "Unable to connect to the server while adding dish.",
+        error: true,
+      });
     } finally {
       setSaving(false);
     }
@@ -182,9 +161,11 @@ export default function StaffMenuManager() {
         setFeedback({ text: `Updated "${parsed.data.name}" (quota: ${parsed.data.quota}).` });
         await fetchMenu(selectedDate);
       }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : "Could not reach server";
-      setFeedback({ text: `Network error updating dish: ${detail}`, error: true });
+    } catch {
+      setFeedback({
+        text: "Unable to connect to the server while updating dish.",
+        error: true,
+      });
     } finally {
       setSaving(false);
     }
@@ -208,9 +189,11 @@ export default function StaffMenuManager() {
         });
         await fetchMenu(selectedDate);
       }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : "Could not reach server";
-      setFeedback({ text: `Network error updating availability: ${detail}`, error: true });
+    } catch {
+      setFeedback({
+        text: "Unable to connect to the server while updating availability.",
+        error: true,
+      });
     } finally {
       setSaving(false);
     }
@@ -230,9 +213,11 @@ export default function StaffMenuManager() {
       } else {
         setFeedback({ text: parsed.error || "Failed to delete dish.", error: true });
       }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : "Could not reach server";
-      setFeedback({ text: `Network error deleting dish: ${detail}`, error: true });
+    } catch {
+      setFeedback({
+        text: "Unable to connect to the server while deleting dish.",
+        error: true,
+      });
     } finally {
       setSaving(false);
     }
@@ -240,39 +225,31 @@ export default function StaffMenuManager() {
 
   const inputStyle = {
     width: "100%",
-    padding: "0.6rem 0.75rem",
+    padding: "0.65rem 0.75rem",
     borderRadius: "0.625rem",
     background: "rgba(255,255,255,0.08)",
-    border: "1px solid rgba(255,255,255,0.15)",
+    border: "1px solid rgba(255,255,255,0.2)",
     color: "white",
     fontSize: "0.875rem",
     boxSizing: "border-box" as const,
+    minHeight: 44,
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }} className="animate-fade-up">
+    <div className="flex flex-col gap-6 animate-fade-up">
       {/* Date Selector + Add Dish Form */}
-      <div className="glass" style={{ padding: "1.75rem" }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: "0.75rem",
-            marginBottom: "1rem",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-            <UtensilsCrossed size={18} color="#818cf8" />
-            <h2 style={{ fontWeight: 700, fontSize: "1.125rem", color: "white", margin: 0 }}>
+      <div className="glass p-4 sm:p-7">
+        <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
+          <div className="flex items-center gap-2">
+            <UtensilsCrossed size={18} color="#a5b4fc" aria-hidden="true" />
+            <h2 className="font-bold text-lg text-white m-0">
               Menu Options by Date &amp; Meal
             </h2>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-            <Calendar size={14} color="rgba(255,255,255,0.55)" />
-            <label htmlFor="menu-filter-date" style={{ fontSize: "0.8rem", color: "rgba(255,255,255,0.6)" }}>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Calendar size={14} color="rgba(226,232,240,0.8)" aria-hidden="true" />
+            <label htmlFor="menu-filter-date" className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
               Menu Date:
             </label>
             <input
@@ -283,33 +260,26 @@ export default function StaffMenuManager() {
                 setLoading(true);
                 setSelectedDate(e.target.value);
               }}
+              className="px-3 py-2 rounded-lg text-white text-sm min-h-[44px]"
               style={{
-                padding: "0.4rem 0.65rem",
-                borderRadius: "0.5rem",
                 background: "rgba(255,255,255,0.08)",
-                border: "1px solid rgba(255,255,255,0.15)",
-                color: "white",
-                fontSize: "0.85rem",
+                border: "1px solid rgba(255,255,255,0.2)",
               }}
             />
           </div>
         </div>
 
-        <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.85rem", margin: "0 0 1.25rem" }}>
+        <p className="text-sm mt-0 mb-5" style={{ color: "var(--text-secondary)" }}>
           Add dishes with portion quotas, edit existing options, or close items for sale.
         </p>
 
+        {/* Fully responsive form grid: 1 col on phone, 2 cols on sm, 5-track on lg */}
         <form
           onSubmit={handleAddDish}
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
-            gap: "0.875rem",
-            alignItems: "end",
-          }}
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 items-end"
         >
           <div>
-            <label htmlFor="menu-meal-select" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>
+            <label htmlFor="menu-meal-select" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
               Meal
             </label>
             <select
@@ -324,8 +294,8 @@ export default function StaffMenuManager() {
             </select>
           </div>
 
-          <div style={{ gridColumn: "span 2" }}>
-            <label htmlFor="menu-name-input" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>
+          <div className="sm:col-span-2">
+            <label htmlFor="menu-name-input" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
               Dish Name
             </label>
             <input
@@ -340,7 +310,7 @@ export default function StaffMenuManager() {
           </div>
 
           <div>
-            <label htmlFor="menu-quota-input" style={{ display: "block", fontSize: "0.75rem", color: "rgba(255,255,255,0.5)", marginBottom: "0.3rem" }}>
+            <label htmlFor="menu-quota-input" className="block text-xs mb-1" style={{ color: "var(--text-secondary)" }}>
               Portion Quota
             </label>
             <input
@@ -358,33 +328,27 @@ export default function StaffMenuManager() {
           <button
             type="submit"
             disabled={saving}
-            className="btn-primary"
+            className="btn-primary touch-target w-full justify-center px-4 py-2.5 text-sm"
             id="add-menu-submit-btn"
-            style={{ padding: "0.6rem 1rem", fontSize: "0.875rem", height: "fit-content" }}
           >
-            <Plus size={15} />
+            <Plus size={15} aria-hidden="true" />
             Add Dish
           </button>
         </form>
 
         {feedback && (
-          <p
+          <div
             role="status"
-            style={{
-              color: feedback.error ? "#fda4af" : "#6ee7b7",
-              fontSize: "0.8125rem",
-              marginTop: "0.875rem",
-              marginBottom: 0,
-            }}
+            className={`mt-4 ${feedback.error ? "alert-error" : "alert-success"}`}
           >
             {feedback.text}
-          </p>
+          </div>
         )}
       </div>
 
       {/* Existing Menu Items for Selected Date */}
-      <div className="glass" style={{ padding: "1.75rem" }}>
-        <h2 style={{ fontWeight: 700, fontSize: "1.125rem", color: "white", margin: "0 0 1rem" }}>
+      <div className="glass p-4 sm:p-7">
+        <h2 className="font-bold text-lg text-white mt-0 mb-4">
           Menu Items for {selectedDate}
         </h2>
 
@@ -393,21 +357,21 @@ export default function StaffMenuManager() {
             <Loader2 size={28} color="#818cf8" style={{ animation: "spin 1s linear infinite" }} />
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+          <div className="flex flex-col gap-5">
             {(["breakfast", "lunch", "dinner"] as Meal[]).map((mealKey) => {
               const mealItems = items.filter((m) => m.meal === mealKey);
               return (
                 <div key={mealKey}>
-                  <h3 style={{ fontSize: "0.9375rem", fontWeight: 700, color: "rgba(255,255,255,0.85)", marginBottom: "0.5rem" }}>
+                  <h3 className="text-sm font-bold text-slate-100 mt-0 mb-2">
                     {MEAL_LABEL[mealKey]} ({mealItems.length} dish{mealItems.length === 1 ? "" : "es"})
                   </h3>
 
                   {mealItems.length === 0 ? (
-                    <p style={{ color: "rgba(255,255,255,0.35)", fontSize: "0.8rem", margin: "0.25rem 0" }}>
+                    <p className="text-xs my-1" style={{ color: "var(--text-muted)" }}>
                       No dishes configured for {MEAL_LABEL[mealKey]} on {selectedDate}.
                     </p>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "0.625rem" }}>
+                    <div className="flex flex-col gap-2.5">
                       {mealItems.map((item) => {
                         const draft = edits[item.id] ?? { name: item.name, quota: item.quota };
                         const isSoldOut = item.reserved >= item.quota;
@@ -417,24 +381,18 @@ export default function StaffMenuManager() {
                           <div
                             key={item.id}
                             data-testid={`staff-menu-item-${item.id}`}
+                            className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3.5 rounded-xl"
                             style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              padding: "0.875rem 1rem",
-                              borderRadius: "0.75rem",
                               background: !item.available
-                                ? "rgba(244,63,94,0.06)"
-                                : "rgba(255,255,255,0.04)",
+                                ? "rgba(244,63,94,0.08)"
+                                : "rgba(255,255,255,0.05)",
                               border: !item.available
-                                ? "1px solid rgba(244,63,94,0.25)"
-                                : "1px solid rgba(255,255,255,0.08)",
-                              flexWrap: "wrap",
-                              gap: "0.75rem",
+                                ? "1px solid rgba(251,113,133,0.35)"
+                                : "1px solid rgba(255,255,255,0.1)",
                             }}
                           >
-                            <div style={{ flex: "1 1 260px", display: "flex", flexDirection: "column", gap: "0.4rem" }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                            <div className="flex-1 min-w-0 flex flex-col gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <input
                                   id={`menu-edit-name-${item.id}`}
                                   type="text"
@@ -446,15 +404,10 @@ export default function StaffMenuManager() {
                                       [item.id]: { ...draft, name: e.target.value },
                                     }))
                                   }
+                                  className="flex-1 min-w-[160px] px-3 py-2 rounded-lg text-white text-sm font-semibold min-h-[44px]"
                                   style={{
-                                    flex: "1 1 180px",
-                                    padding: "0.35rem 0.6rem",
-                                    borderRadius: "0.45rem",
-                                    background: "rgba(255,255,255,0.07)",
-                                    border: "1px solid rgba(255,255,255,0.14)",
-                                    color: "white",
-                                    fontSize: "0.875rem",
-                                    fontWeight: 600,
+                                    background: "rgba(255,255,255,0.08)",
+                                    border: "1px solid rgba(255,255,255,0.2)",
                                   }}
                                 />
                                 <span
@@ -471,16 +424,17 @@ export default function StaffMenuManager() {
                                     : "On Sale"}
                                 </span>
                               </div>
-                              <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.78rem", margin: 0 }}>
+                              <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
                                 {item.reserved} / {item.quota} reserved &nbsp;·&nbsp; {remaining} remaining &nbsp;·&nbsp; ID: {item.id}
                               </p>
                             </div>
 
-                            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: "0.3rem" }}>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5">
                                 <label
                                   htmlFor={`menu-edit-quota-${item.id}`}
-                                  style={{ fontSize: "0.75rem", color: "rgba(255,255,255,0.5)" }}
+                                  className="text-xs"
+                                  style={{ color: "var(--text-secondary)" }}
                                 >
                                   Quota:
                                 </label>
@@ -496,15 +450,10 @@ export default function StaffMenuManager() {
                                       [item.id]: { ...draft, quota: Number(e.target.value) },
                                     }))
                                   }
+                                  className="w-20 px-2 py-2 rounded-lg text-white text-sm text-center min-h-[44px]"
                                   style={{
-                                    width: 64,
-                                    padding: "0.3rem 0.4rem",
-                                    borderRadius: "0.375rem",
                                     background: "rgba(255,255,255,0.08)",
-                                    border: "1px solid rgba(255,255,255,0.15)",
-                                    color: "white",
-                                    fontSize: "0.8125rem",
-                                    textAlign: "center",
+                                    border: "1px solid rgba(255,255,255,0.2)",
                                   }}
                                 />
                               </div>
@@ -515,21 +464,14 @@ export default function StaffMenuManager() {
                                 onClick={() => void handleSaveEdit(item)}
                                 disabled={saving}
                                 title="Save dish edits"
+                                className="touch-target px-3 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                                 style={{
-                                  padding: "0.35rem 0.65rem",
-                                  borderRadius: "0.5rem",
-                                  background: "rgba(99,102,241,0.2)",
-                                  border: "1px solid rgba(99,102,241,0.4)",
-                                  color: "#c7d2fe",
-                                  fontSize: "0.75rem",
-                                  fontWeight: 600,
-                                  cursor: "pointer",
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "0.3rem",
+                                  background: "rgba(99,102,241,0.28)",
+                                  border: "1px solid rgba(129,140,248,0.5)",
+                                  color: "#e0e7ff",
                                 }}
                               >
-                                <Save size={12} />
+                                <Save size={13} aria-hidden="true" />
                                 Save
                               </button>
 
@@ -538,25 +480,18 @@ export default function StaffMenuManager() {
                                 id={`menu-toggle-sale-${item.id}`}
                                 onClick={() => void handleToggleSale(item)}
                                 disabled={saving}
+                                className="touch-target px-3 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                                 style={{
-                                  padding: "0.35rem 0.65rem",
-                                  borderRadius: "0.5rem",
                                   background: item.available
-                                    ? "rgba(244,63,94,0.15)"
-                                    : "rgba(16,185,129,0.18)",
+                                    ? "rgba(225,29,72,0.2)"
+                                    : "rgba(16,185,129,0.22)",
                                   border: item.available
-                                    ? "1px solid rgba(244,63,94,0.3)"
-                                    : "1px solid rgba(16,185,129,0.3)",
-                                  color: item.available ? "#fda4af" : "#6ee7b7",
-                                  fontSize: "0.75rem",
-                                  fontWeight: 600,
-                                  cursor: "pointer",
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "0.3rem",
+                                    ? "1px solid rgba(251,113,133,0.45)"
+                                    : "1px solid rgba(52,211,153,0.45)",
+                                  color: item.available ? "#ffe4e6" : "#a7f3d0",
                                 }}
                               >
-                                <Power size={12} />
+                                <Power size={13} aria-hidden="true" />
                                 {item.available ? "Close Sale" : "Reopen Sale"}
                               </button>
 
@@ -566,16 +501,15 @@ export default function StaffMenuManager() {
                                 onClick={() => void handleDelete(item)}
                                 disabled={saving}
                                 title="Delete dish"
+                                aria-label="Delete dish"
+                                className="touch-target inline-flex items-center justify-center rounded-xl cursor-pointer"
                                 style={{
-                                  padding: "0.35rem 0.5rem",
-                                  borderRadius: "0.5rem",
-                                  background: "rgba(255,255,255,0.06)",
-                                  border: "1px solid rgba(255,255,255,0.12)",
-                                  color: "rgba(255,255,255,0.5)",
-                                  cursor: "pointer",
+                                  background: "rgba(255,255,255,0.08)",
+                                  border: "1px solid rgba(255,255,255,0.18)",
+                                  color: "var(--text-secondary)",
                                 }}
                               >
-                                <Trash2 size={13} />
+                                <Trash2 size={14} aria-hidden="true" />
                               </button>
                             </div>
                           </div>

@@ -11,6 +11,7 @@ process.env.DORM_DINE_STORE_PATH = path.join(testStoreDir, "test-dormdine.json")
 const { resetDb } = await import("../lib/store.ts");
 const {
   createStudentSessionToken,
+  createStaffSessionToken,
   STUDENT_SESSION_COOKIE,
   STAFF_SESSION_COOKIE,
 } = await import("../lib/auth.ts");
@@ -24,7 +25,7 @@ const STUDENT_COOKIE = `${STUDENT_SESSION_COOKIE}=${createStudentSessionToken({
   studentId: "S20260001",
   studentName: "Ayse Demir",
 })}`;
-const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=authenticated`;
+const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=${createStaffSessionToken()}`;
 
 test("Staff Menu Management API (/api/menu & /api/menu/[id])", async (t) => {
   await t.test("rejects unauthenticated (401) and student-only (403) mutations", async () => {

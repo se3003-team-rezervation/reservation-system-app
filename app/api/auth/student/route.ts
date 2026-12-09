@@ -4,6 +4,7 @@ import {
   buildClearStudentSessionCookieHeader,
   buildStudentSessionCookieHeader,
   getAuthSession,
+  getSessionSecretError,
 } from "../../../../lib/auth.ts";
 
 export async function GET(request: NextRequest) {
@@ -15,6 +16,18 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const secretError = getSessionSecretError();
+  if (secretError) {
+    console.error("[POST /api/auth/student] Configuration block:", secretError);
+    return Response.json(
+      {
+        success: false,
+        error: "Student authentication is not properly configured on this server.",
+      },
+      { status: 503 }
+    );
+  }
+
   let body: { studentId?: string; password?: string } = {};
   try {
     body = await request.json();
@@ -51,15 +64,15 @@ export async function POST(request: NextRequest) {
     student,
   });
 
-  response.headers.set("Set-Cookie", buildStudentSessionCookieHeader(student));
+  response.headers.set("Set-Cookie", buildStudentSessionCookieHeader(student, request));
   return response;
 }
 
-export async function DELETE() {
+export async function DELETE(request?: NextRequest) {
   const response = Response.json({
     success: true,
     message: "Signed out from student session",
   });
-  response.headers.set("Set-Cookie", buildClearStudentSessionCookieHeader());
+  response.headers.set("Set-Cookie", buildClearStudentSessionCookieHeader(request));
   return response;
 }

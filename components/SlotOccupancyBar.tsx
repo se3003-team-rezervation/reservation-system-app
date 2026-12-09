@@ -58,6 +58,8 @@ export default function SlotOccupancyBar({ slots }: SlotOccupancyBarProps) {
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: "0.5rem",
                         marginBottom: "0.5rem",
                       }}
                     >

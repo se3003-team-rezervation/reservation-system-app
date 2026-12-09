@@ -87,7 +87,7 @@ export default function MealCard({ meal, selected, onClick }: MealCardProps) {
         <p style={{ fontWeight: 700, fontSize: "1.0625rem", color: "white", margin: 0 }}>
           {config.label}
         </p>
-        <p style={{ fontSize: "0.8125rem", color: "rgba(255,255,255,0.55)", marginTop: "0.2rem" }}>
+        <p style={{ fontSize: "0.85rem", color: "rgba(226,232,240,0.82)", marginTop: "0.2rem" }}>
           {config.time}
         </p>
       </div>

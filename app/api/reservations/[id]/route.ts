@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { getAuthSession } from "../../../../lib/auth.ts";
+import { getIstanbulToday, isSlotEnded } from "../../../../lib/time.ts";
 import {
   getDb,
   saveDb,
@@ -73,6 +74,18 @@ export async function PATCH(
         { status: 409 }
       );
     }
+    if (reservation.status === "checked-in") {
+      return Response.json(
+        { error: "Cannot cancel a checked-in reservation" },
+        { status: 409 }
+      );
+    }
+    if (isSlotEnded(reservation.endTime, reservation.date)) {
+      return Response.json(
+        { error: "Cannot cancel a reservation after its time slot has ended" },
+        { status: 400 }
+      );
+    }
 
     return await withSlotLock(reservation.slotId, async () => {
       if (reservation.status === "active") {
@@ -138,6 +151,21 @@ export async function PATCH(
 
   if (reservation.status === "cancelled") {
     return Response.json({ error: "Reservation is cancelled" }, { status: 409 });
+  }
+
+  const today = getIstanbulToday();
+  if (reservation.date > today) {
+    return Response.json(
+      { error: "Cannot check in a reservation scheduled for a future date" },
+      { status: 400 }
+    );
+  }
+
+  if (isSlotEnded(reservation.endTime, reservation.date)) {
+    return Response.json(
+      { error: "Cannot check in an expired reservation" },
+      { status: 400 }
+    );
   }
 
   reservation.status = "checked-in";
@@ -206,6 +234,20 @@ export async function DELETE(
     return Response.json(
       { error: "Reservation is already cancelled" },
       { status: 409 }
+    );
+  }
+
+  if (reservation.status === "checked-in") {
+    return Response.json(
+      { error: "Cannot cancel a checked-in reservation" },
+      { status: 409 }
+    );
+  }
+
+  if (isSlotEnded(reservation.endTime, reservation.date)) {
+    return Response.json(
+      { error: "Cannot cancel a reservation after its time slot has ended" },
+      { status: 400 }
     );
   }
 

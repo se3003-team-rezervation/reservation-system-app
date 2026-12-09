@@ -117,10 +117,11 @@ export async function PATCH(
       return Response.json(item);
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to update menu item";
     console.error("[PATCH /api/menu/[id]] Error:", err);
-    return Response.json({ error: message }, { status: 500 });
+    return Response.json(
+      { error: "Unable to update menu item right now. Please try again." },
+      { status: 500 }
+    );
   }
 }
 
@@ -161,9 +162,10 @@ export async function DELETE(
       return Response.json({ success: true, removed });
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to delete menu item";
     console.error("[DELETE /api/menu/[id]] Error:", err);
-    return Response.json({ error: message }, { status: 500 });
+    return Response.json(
+      { error: "Unable to delete menu item right now. Please try again." },
+      { status: 500 }
+    );
   }
 }

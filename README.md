@@ -1,24 +1,26 @@
 # 🍽️ DormDine – Cafeteria Reservation System
 
-> Skip the queue. Reserve your seat. Walk in with a QR code.
+> Skip the queue. Reserve your seat and dish. Walk in with a QR code.
 
-DormDine is a full-stack web application that allows university dormitory students to pre-book cafeteria time slots, receive a unique QR code, and check in seamlessly. Cafeteria staff can monitor slot occupancy in real time and scan/validate QR codes at the entrance.
+DormDine is a full-stack web application that allows university dormitory students to sign in, pre-book cafeteria time slots and daily meal options, receive a unique QR code, and check in seamlessly. Cafeteria staff manage daily menus, monitor slot occupancy in real time, and validate student entries via camera QR scanning or manual reservation codes.
 
 ---
 
 ## ✨ Features
 
-### Student Flow
-- Select a meal (Breakfast / Lunch / Dinner)
-- Choose an available time slot with live occupancy indicators
-- Receive a unique reservation ID and scannable **QR Code**
-- View and manage reservations from the "My Reservations" tab
+### Student Flow (`/login`, `/`, `/reserve`, `/my-reservations`)
+- **Pre-registered Student Login (`/login`):** HMAC-signed `HttpOnly` student session cookies with server-side ownership enforcement (self-registration disabled).
+- **Meal, Time Slot & Dish Selection:** Pick Breakfast, Lunch, or Dinner → choose an upcoming `Europe/Istanbul` time slot (ended slots are disabled and shown as `Ended`) → pick one available dish (sold-out dishes are visible but disabled) → review Date, Time Slot, and Dish summary → confirm.
+- **Minimal QR Code & History (`/my-reservations`):** Generates a scannable QR code containing only the reservation ID (`{"id":"RES..."}`), tracks active/checked-in/expired/cancelled records, removes QR actions on cancelled or expired records, and releases both slot capacity and dish portion quota atomically on valid cancellation.
+- **Mobile-first Responsive UI:** Single-column mobile layout (`320px–430px+`), `≥44×44px` touch targets, compact mobile student identity bar, and full-width QR display below cards on phones (two-column layout on desktop).
 
 ### Staff Panel (`/staff`)
-- Real-time slot occupancy dashboard with color-coded progress bars
-- QR code scanning via device camera
-- Manual check-in by entering reservation ID
-- Reservation list with one-click check-in buttons
+- **Signed Staff Session:** PIN login issues an HMAC-signed `HttpOnly` session token; student sessions alone cannot manage menus, slots, reports, or check-ins (`403`).
+- **Real-Time Slot Overview & Analytics:** Live slot occupancy counter (`Slot Occupancy (Booked)`) separated clearly from today's `Europe/Istanbul` live reservation counts (`Active Today`, `Checked In Today`).
+- **Menu Management:** Add, edit, close/reopen for sale, or delete dishes per date and meal with portion quotas.
+- **Slot Management:** Create, resize, enable/disable, or delete dining time slots.
+- **QR & Manual Code Check-in:** Camera QR scanning (`html5-qrcode`) plus manual reservation ID fallback (6-character suffix or full ID), displaying the student's selected dish and enforcing `Europe/Istanbul` time boundaries.
+- **CSV Reports:** Staff-protected daily attendance and slot utilization CSV exports.
 
 ---
 
@@ -32,79 +34,113 @@ DormDine is a full-stack web application that allows university dormitory studen
 | Icons | Lucide React |
 | QR Generation | `qrcode.react` |
 | QR Scanning | `html5-qrcode` |
-| Data | Persistent JSON file store (`.data/dormdine.json`) + `localStorage` |
+| Primary Storage | PostgreSQL (`pg`) with row-level locks (`FOR UPDATE`) & atomic transactions |
+| Fallback Storage | Local JSON file store (`.data/dormdine.json`) |
+| Testing | Node.js built-in test runner (`node --test`) + Playwright Chromium E2E |
+
+---
+
+## 🗄️ PostgreSQL vs Local JSON Fallback
+
+DormDine supports two persistent storage modes selected via `DORMDINE_STORAGE` (and `DATABASE_URL`):
+
+| Mode | Configuration | Behavior & Use Case |
+|------|---------------|---------------------|
+| **PostgreSQL (Recommended)** | `DORMDINE_STORAGE=postgres` and `DATABASE_URL=postgresql://...` | Uses PostgreSQL tables (`time_slots`, `menu_items`, `reservations`), transactional advisory + row locks (`pg_advisory_xact_lock`, `SELECT ... FOR UPDATE`), and a partial unique index to guarantee atomic slot + dish quota updates under high concurrency (verified with 25 concurrent requests). Automatically initializes/migrates schema on first run. |
+| **Local JSON Fallback** | `DORMDINE_STORAGE=file` (or omit `DATABASE_URL`) | Persists data to `.data/dormdine.json` (customizable via `DORMDINE_DATA_FILE`) using in-process lock serialization. Intended for quick single-process local demos without running a PostgreSQL server. Not recommended for multi-instance production deployments. |
+
+---
+
+## 🔐 Environment Variables & Local Demo Setup
+
+Copy `.env.example` to `.env.local` (never commit `.env.local` or real credentials):
+
+```bash
+cp .env.example .env.local
+```
+
+### Variable Reference
+
+| Variable Name | Required? | Description |
+|---------------|-----------|-------------|
+| `DORMDINE_STORAGE` | Optional | `"postgres"` (recommended), `"file"` (JSON fallback), or `"memory"` (ephemeral tests). |
+| `DATABASE_URL` | Required for PostgreSQL | PostgreSQL connection string (e.g. `postgresql://localhost:5432/dormdine`). |
+| `DORMDINE_DATA_FILE` | Optional | Custom JSON file path when `DORMDINE_STORAGE=file` (default: `.data/dormdine.json`). |
+| `STAFF_PIN` | **Required in production** | PIN to unlock `/staff`. In local development (`NODE_ENV=development`), falls back to `1234` if unset. In `NODE_ENV=production`, default `1234` or missing `STAFF_PIN` is blocked (`503`). |
+| `SESSION_SECRET` | **Required in production** | Secret string (minimum 16 characters) used to HMAC-sign both Student and Staff `HttpOnly` session cookies. In `NODE_ENV=production`, missing, short, or default dev secrets are blocked (`503`). |
+| `DORMDINE_STUDENT_ACCOUNTS_JSON` | Optional | JSON array of pre-defined student accounts (`[{"studentId":"...","studentName":"...","password":"..."}]`). Overrides/extends built-in development demo accounts. |
+| `NEXT_PUBLIC_APP_URL` | Optional | Base application URL (default: `http://localhost:3000`). |
+
+> **Security Note:** Never commit `.env.local`, real student credentials, production `STAFF_PIN`, or `SESSION_SECRET` values to Git.
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Node.js 18+
-- npm 9+
+- Node.js 22 (matches CI)
+- npm 10+
+- PostgreSQL 16+ (optional if running with `DORMDINE_STORAGE=file`, required for PostgreSQL mode and E2E tests)
 
-### Installation
+### Local Development
 
 ```bash
-# Clone the repository
-git clone https://github.com/se3003-team-rezervation/reservation-system-app.git
-cd reservation-system-app
-
 # Install dependencies
 npm install
 
-# Start the development server
+# Run in local development mode (uses .env.local)
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open [http://localhost:3000](http://localhost:3000) in your browser:
+- **Student Login:** `http://localhost:3000/login`
+- **Staff Panel:** `http://localhost:3000/staff`
 
-### Build for Production
+### Production Build & Run
+
+When running `npm start` (`NODE_ENV=production`), set a non-default `STAFF_PIN` and a strong `SESSION_SECRET` (≥16 characters) in your environment or `.env.local`:
 
 ```bash
 npm run build
-npm start
+STAFF_PIN="<your-non-default-pin>" SESSION_SECRET="<strong-random-secret-min-16-chars>" npm start
 ```
 
 ---
 
-## 📁 Project Structure
+## 🧪 Running Tests
 
-```
-reservation-system-app/
-├── app/
-│   ├── layout.tsx               # Root layout
-│   ├── page.tsx                 # Student home (meal selection)
-│   ├── reserve/page.tsx         # Time slot selection + QR confirmation
-│   ├── my-reservations/page.tsx # Student reservation history
-│   ├── staff/page.tsx           # Staff panel
-│   └── api/
-│       ├── slots/route.ts       # GET /api/slots
-│       ├── reservations/route.ts         # GET + POST /api/reservations
-│       └── reservations/[id]/route.ts   # GET + PATCH /api/reservations/:id
-├── components/
-│   ├── Navbar.tsx
-│   ├── MealCard.tsx
-│   ├── SlotCard.tsx
-│   ├── QRDisplay.tsx
-│   ├── QRScanner.tsx
-│   └── SlotOccupancyBar.tsx
-└── lib/
-    ├── types.ts        # Shared TypeScript interfaces
-    ├── mockStore.ts    # Seed data + helpers
-    └── store.ts        # Persistent JSON file store
+```bash
+# Lint and TypeScript typecheck
+npm run lint
+npx tsc --noEmit
+
+# Unit, API (JSON fallback), Auth, Time Boundary & PostgreSQL integration tests
+DATABASE_URL="postgresql://localhost:5432/dormdine_test" DORMDINE_STORAGE=postgres npm test
+
+# Build & run Playwright Chromium E2E tests (Desktop + 320/390/430px Mobile)
+npm run build
+DATABASE_URL="postgresql://localhost:5432/dormdine_test" DORMDINE_STORAGE=postgres npm run test:e2e
 ```
 
 ---
 
 ## 🔌 API Reference
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/api/slots?meal=lunch` | List time slots, optionally filtered by meal |
-| `GET` | `/api/reservations` | List all reservations |
-| `POST` | `/api/reservations` | Create a new reservation |
-| `GET` | `/api/reservations/:id` | Get a single reservation |
-| `PATCH` | `/api/reservations/:id` | Check in a student |
+| Method | Endpoint | Auth Required | Description |
+|--------|----------|---------------|-------------|
+| `GET` / `POST` / `DELETE` | `/api/auth/student` | Public / Student | Check, sign in, or sign out student session |
+| `GET` / `POST` / `DELETE` | `/api/auth/staff` | Public / Staff | Check, unlock (PIN), or lock staff session |
+| `GET` | `/api/slots?meal=lunch` | Public | List time slots (`all=true` includes disabled) |
+| `POST` | `/api/slots` | **Staff** | Create a new time slot |
+| `PATCH` / `DELETE` | `/api/slots/:id` | **Staff** | Update capacity/status or delete a slot |
+| `GET` | `/api/menu?meal=lunch&date=YYYY-MM-DD` | Public | List available dishes (`all=true` includes closed) |
+| `POST` / `PATCH` / `DELETE` | `/api/menu` & `/api/menu/:id` | **Staff** | Add, edit, close/reopen, or delete menu dishes |
+| `GET` | `/api/reservations` | Student (own) / Staff (all) | List reservations (`?mine=true` requires student) |
+| `POST` | `/api/reservations` | **Student** | Atomically book slot + single dish (1 active/meal/day) |
+| `GET` | `/api/reservations/:id` | Owner / Staff | Fetch reservation details for QR or check-in |
+| `PATCH` | `/api/reservations/:id` | **Staff** (check-in) / Owner (cancel) | Check in student or cancel active reservation |
+| `DELETE` | `/api/reservations/:id` | **Student (Owner)** | Cancel active reservation and release slot + dish quota |
+| `GET` | `/api/reports/export?type=attendance\|slots` | **Staff** | Export CSV attendance or slot utilization report |
 
 ---
 
@@ -112,9 +148,3 @@ reservation-system-app/
 
 SE3003 – Software Project Management  
 Group project – Cafeteria Reservation System
-
----
-
-## 📄 License
-
-This project is developed for educational purposes as part of the SE3003 course.

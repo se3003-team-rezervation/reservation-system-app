@@ -1,4 +1,5 @@
-import type { TimeSlot, Reservation, MenuItem } from "./types";
+import type { TimeSlot, Reservation, MenuItem } from "./types.ts";
+import { getIstanbulToday } from "./time.ts";
 
 /**
  * Seed data used to initialise the persistent store (see `lib/store.ts`)
@@ -9,7 +10,7 @@ import type { TimeSlot, Reservation, MenuItem } from "./types";
  */
 
 export function getTodayDateString(): string {
-  return new Date().toISOString().split("T")[0];
+  return getIstanbulToday();
 }
 
 export function createSeedSlots(): TimeSlot[] {
@@ -69,7 +70,7 @@ export function createSeedReservations(): Reservation[] {
       meal: "lunch",
       startTime: "12:30",
       endTime: "13:00",
-      date: now.toISOString().split("T")[0],
+      date: getIstanbulToday(),
       status: "active",
       createdAt: now.toISOString(),
     },

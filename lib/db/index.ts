@@ -5,8 +5,8 @@ import {
   createSeedReservations,
   createSeedMenuItems,
   generateReservationId,
-  getTodayDateString,
 } from "../mockStore.ts";
+import { getIstanbulToday, isSlotEnded } from "../time.ts";
 
 const { Pool } = pg;
 
@@ -574,7 +574,7 @@ export async function pgCreateReservationTx(params: {
       return { success: false, error: "Slot not found", status: 404 };
     }
 
-    const reservationDate = params.date || getTodayDateString();
+    const reservationDate = params.date || getIstanbulToday();
     const studentMealLockKey = `${params.studentId}:${slotMealRes.rows[0].meal}:${reservationDate}`;
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
       studentMealLockKey,
@@ -596,6 +596,11 @@ export async function pgCreateReservationTx(params: {
     if (slot.disabled) {
       await client.query("ROLLBACK");
       return { success: false, error: "This slot is currently disabled", status: 400 };
+    }
+
+    if (isSlotEnded(slot.endTime, reservationDate)) {
+      await client.query("ROLLBACK");
+      return { success: false, error: "This time slot has already ended", status: 400 };
     }
 
     if (slot.booked >= slot.capacity) {
@@ -757,6 +762,20 @@ export async function pgCancelReservationTx(
       return { success: false, error: "Reservation is already cancelled", status: 409 };
     }
 
+    if (reservation.status === "checked-in") {
+      await client.query("ROLLBACK");
+      return { success: false, error: "Cannot cancel a checked-in reservation", status: 409 };
+    }
+
+    if (isSlotEnded(reservation.endTime, reservation.date)) {
+      await client.query("ROLLBACK");
+      return {
+        success: false,
+        error: "Cannot cancel a reservation after its time slot has ended",
+        status: 400,
+      };
+    }
+
     // Release BOTH slot capacity and dish portion quota atomically if active
     if (reservation.status === "active") {
       await client.query(
@@ -824,6 +843,25 @@ export async function pgCheckInReservationTx(id: string): Promise<TxResult<Reser
     if (reservation.status === "cancelled") {
       await client.query("ROLLBACK");
       return { success: false, error: "Reservation is cancelled", status: 409 };
+    }
+
+    const today = getIstanbulToday();
+    if (reservation.date > today) {
+      await client.query("ROLLBACK");
+      return {
+        success: false,
+        error: "Cannot check in a reservation scheduled for a future date",
+        status: 400,
+      };
+    }
+
+    if (isSlotEnded(reservation.endTime, reservation.date)) {
+      await client.query("ROLLBACK");
+      return {
+        success: false,
+        error: "Cannot check in an expired reservation",
+        status: 400,
+      };
     }
 
     await client.query(

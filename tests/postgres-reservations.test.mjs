@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 // Configure test environment to connect to local test PostgreSQL database
 process.env.DORMDINE_STORAGE = "postgres";
 process.env.DATABASE_URL = process.env.DATABASE_URL || "postgresql://localhost:5432/dormdine_test";
+process.env.DORMDINE_ALLOW_TEST_CLOCK = "1";
+process.env.DORMDINE_NOW_ISO = "2026-12-10T06:30:00+03:00";
 
 // Register 25 test student accounts + reopen test student as pre-defined accounts for concurrency verification
 const concurrentTestAccounts = Array.from({ length: 25 }, (_, i) => ({
@@ -27,6 +29,7 @@ const {
 
 const {
   createStudentSessionToken,
+  createStaffSessionToken,
   STUDENT_SESSION_COOKIE,
   STAFF_SESSION_COOKIE,
 } = await import("../lib/auth.ts");
@@ -50,8 +53,8 @@ function studentCookie(studentId, studentName) {
   return `${STUDENT_SESSION_COOKIE}=${token}`;
 }
 
-const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=authenticated`;
-const TODAY = new Date().toISOString().split("T")[0];
+const STAFF_COOKIE = `${STAFF_SESSION_COOKIE}=${createStaffSessionToken()}`;
+const TODAY = "2026-12-10";
 
 test("PostgreSQL M3 Integration: Auth, Ownership, Dish Quotas, Atomic Transactions & Concurrency", async (t) => {
   await t.test("initializes PostgreSQL schema and seeds slots, menus, and reservations", async () => {
@@ -500,5 +503,62 @@ test("PostgreSQL M3 Integration: Auth, Ownership, Dish Quotas, Atomic Transactio
     assert.ok(testSlot);
     assert.equal(testSlot.booked, 30);
     assert.equal(testSlot.capacity, 30);
+  });
+
+  await t.test("PostgreSQL rejects past-slot booking, expired cancellation, and expired check-in", async () => {
+    const pool = getPgPool();
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T10:00:00+03:00";
+
+    // Breakfast slot b1 (07:00–07:30) has already ended at 10:00 Istanbul time
+    const b1Before = (await pool.query("SELECT booked FROM time_slots WHERE id = 'b1'")).rows[0].booked;
+    const pastRes = await createReservation(
+      new Request("http://localhost/api/reservations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: studentCookie("S20260004", "Can Yilmaz"),
+        },
+        body: JSON.stringify({ slotId: "b1", menuItemId: "m_b1", date: TODAY }),
+      })
+    );
+    assert.equal(pastRes.status, 400);
+    assert.equal((await pastRes.json()).error, "This time slot has already ended");
+    const b1After = (await pool.query("SELECT booked FROM time_slots WHERE id = 'b1'")).rows[0].booked;
+    assert.equal(b1After, b1Before);
+
+    // Insert an expired active reservation for b1 and verify cancel & check-in are rejected
+    await pool.query(
+      `INSERT INTO reservations (id, student_name, student_id, slot_id, meal, start_time, end_time, date, status)
+       VALUES ('RESPGEXP1', 'Can Yilmaz', 'S20260004', 'b1', 'breakfast', '07:00', '07:30', $1, 'active')
+       ON CONFLICT (id) DO NOTHING`,
+      [TODAY]
+    );
+
+    const expCancel = await deleteReservation(
+      new Request("http://localhost/api/reservations/RESPGEXP1", {
+        method: "DELETE",
+        headers: { Cookie: studentCookie("S20260004", "Can Yilmaz") },
+      }),
+      { params: Promise.resolve({ id: "RESPGEXP1" }) }
+    );
+    assert.equal(expCancel.status, 400);
+    assert.equal(
+      (await expCancel.json()).error,
+      "Cannot cancel a reservation after its time slot has ended"
+    );
+
+    const expCheckIn = await updateReservation(
+      new Request("http://localhost/api/reservations/RESPGEXP1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: STAFF_COOKIE },
+        body: JSON.stringify({ status: "checked-in" }),
+      }),
+      { params: Promise.resolve({ id: "RESPGEXP1" }) }
+    );
+    assert.equal(expCheckIn.status, 400);
+    assert.equal((await expCheckIn.json()).error, "Cannot check in an expired reservation");
+
+    await pool.query("DELETE FROM reservations WHERE id = 'RESPGEXP1'");
+    process.env.DORMDINE_NOW_ISO = "2026-12-10T06:30:00+03:00";
   });
 });
