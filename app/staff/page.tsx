@@ -835,6 +835,7 @@ export default function StaffPage() {
                   {[...reservations].reverse().map((res) => (
                     <div
                       key={res.id}
+                      data-testid={`staff-reservation-row-${res.id}`}
                       style={{
                         display: "flex",
                         alignItems: "center",

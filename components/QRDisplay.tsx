@@ -64,6 +64,9 @@ export default function QRDisplay({ reservation }: QRDisplayProps) {
 
       {/* QR Code */}
       <div
+        data-testid="reservation-qr-container"
+        role="img"
+        aria-label={`QR code for reservation ${reservation.id}`}
         style={{
           padding: "1rem",
           background: "white",
@@ -88,7 +91,13 @@ export default function QRDisplay({ reservation }: QRDisplayProps) {
           gap: "0.625rem",
         }}
       >
-        <DetailRow icon={<Hash size={14} />} label="Reservation ID" value={reservation.id} mono />
+        <DetailRow
+          icon={<Hash size={14} />}
+          label="Reservation ID"
+          value={reservation.id}
+          mono
+          valueTestId="reservation-id"
+        />
         <DetailRow
           icon={<UtensilsCrossed size={14} />}
           label="Meal"
@@ -133,11 +142,13 @@ function DetailRow({
   label,
   value,
   mono = false,
+  valueTestId,
 }: {
   icon: React.ReactNode;
   label: string;
   value: string;
   mono?: boolean;
+  valueTestId?: string;
 }) {
   return (
     <div
@@ -163,6 +174,7 @@ function DetailRow({
         {label}
       </div>
       <span
+        data-testid={valueTestId}
         style={{
           color: "white",
           fontWeight: 600,
