@@ -1,5 +1,6 @@
 "use client";
-import { useState, useSyncExternalStore, useMemo } from "react";
+import { useEffect, useState, useSyncExternalStore, useMemo, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import QRDisplay from "@/components/QRDisplay";
 import { Reservation } from "@/lib/types";
@@ -14,6 +15,7 @@ import {
   UtensilsCrossed,
   Wifi,
   WifiOff,
+  Loader2,
 } from "lucide-react";
 import Link from "next/link";
 
@@ -37,22 +39,9 @@ const MEAL_GRADIENT: Record<string, string> = {
 
 type Tab = "active" | "all";
 
-function subscribe(callback: () => void) {
-  window.addEventListener("storage", callback);
-  window.addEventListener("dormDineReservationsChange", callback);
-  return () => {
-    window.removeEventListener("storage", callback);
-    window.removeEventListener("dormDineReservationsChange", callback);
-  };
-}
-
-function getReservationsSnapshot(): string {
-  return localStorage.getItem("dormDineReservations") || "[]";
-}
-
-const SERVER_SNAPSHOT = "[]";
-function getServerSnapshot(): string {
-  return SERVER_SNAPSHOT;
+interface StudentIdentity {
+  studentId: string;
+  studentName: string;
 }
 
 function subscribeOnline(callback: () => void) {
@@ -68,34 +57,80 @@ function getOnlineSnapshot(): boolean {
   return typeof navigator !== "undefined" ? navigator.onLine : true;
 }
 
-function useIsMounted() {
-  return useSyncExternalStore(
-    () => () => {},
-    () => true,
-    () => false
-  );
-}
-
 export default function MyReservationsPage() {
-  const mounted = useIsMounted();
+  const router = useRouter();
   const isOnline = useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true);
-  const rawReservations = useSyncExternalStore(
-    subscribe,
-    getReservationsSnapshot,
-    getServerSnapshot
-  );
 
-  const reservations: Reservation[] = useMemo(() => {
-    try {
-      return JSON.parse(rawReservations);
-    } catch {
-      return [];
-    }
-  }, [rawReservations]);
-
+  const [student, setStudent] = useState<StudentIdentity | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [reservations, setReservations] = useState<Reservation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [verifiedQrReservation, setVerifiedQrReservation] = useState<Reservation | null>(null);
   const [tab, setTab] = useState<Tab>("active");
   const [showQR, setShowQR] = useState(false);
+  const [actionError, setActionError] = useState("");
+
+  const loadReservations = useCallback(
+    async (studentId: string) => {
+      const storageKey = `dormDineReservations_${studentId}`;
+      try {
+        const res = await fetch("/api/reservations?mine=true");
+        if (res.status === 401) {
+          router.replace("/login?next=%2Fmy-reservations");
+          return;
+        }
+        if (res.ok) {
+          const data: Reservation[] = await res.json();
+          setReservations(data);
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(data));
+          } catch {
+            // ignore storage errors
+          }
+          setLoading(false);
+          return;
+        }
+      } catch {
+        // Offline fallback to student-scoped cache
+        try {
+          const cached = JSON.parse(localStorage.getItem(storageKey) || "[]");
+          if (Array.isArray(cached)) {
+            setReservations(cached);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      setLoading(false);
+    },
+    [router]
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/student")
+      .then((r) => r.json())
+      .then((data) => {
+        if (!active) return;
+        if (!data.authenticated || !data.student) {
+          router.replace("/login?next=%2Fmy-reservations");
+          return;
+        }
+        setStudent(data.student);
+        setCheckingAuth(false);
+        void loadReservations(data.student.studentId);
+      })
+      .catch(() => {
+        if (active) {
+          router.replace("/login?next=%2Fmy-reservations");
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [loadReservations, router]);
 
   const activeReservations = useMemo(
     () => reservations.filter((r) => r.status === "active"),
@@ -103,37 +138,88 @@ export default function MyReservationsPage() {
   );
 
   const selected = useMemo(() => {
+    if (verifiedQrReservation && verifiedQrReservation.id === selectedId) {
+      return verifiedQrReservation;
+    }
     if (selectedId) {
       const found = reservations.find((r) => r.id === selectedId);
       if (found) return found;
     }
-    const latestActive = [...reservations].reverse().find((r) => r.status === "active");
-    return latestActive ?? reservations[reservations.length - 1] ?? null;
-  }, [reservations, selectedId]);
+    const latestActive = reservations.find((r) => r.status === "active");
+    return latestActive ?? reservations[0] ?? null;
+  }, [reservations, selectedId, verifiedQrReservation]);
+
+  async function handleOpenQR(res: Reservation) {
+    setActionError("");
+    setSelectedId(res.id);
+
+    if (isOnline) {
+      try {
+        const apiRes = await fetch(`/api/reservations/${encodeURIComponent(res.id)}`);
+        if (apiRes.status === 401) {
+          router.replace("/login?next=%2Fmy-reservations");
+          return;
+        }
+        if (apiRes.status === 403) {
+          setActionError("You are not authorized to view this reservation.");
+          setShowQR(false);
+          return;
+        }
+        if (apiRes.ok) {
+          const fresh: Reservation = await apiRes.json();
+          setVerifiedQrReservation(fresh);
+          setReservations((prev) =>
+            prev.map((item) => (item.id === fresh.id ? fresh : item))
+          );
+          setShowQR(true);
+          return;
+        }
+      } catch {
+        // Offline fallback below
+      }
+    }
+
+    setVerifiedQrReservation(res);
+    setShowQR(true);
+  }
 
   async function removeReservation(id: string) {
+    if (!student) return;
+    setActionError("");
     try {
-      await fetch(`/api/reservations/${id}`, { method: "DELETE" });
-    } catch {
-      // server sync failure fallback
-    }
-    try {
-      const stored: Reservation[] = JSON.parse(
-        localStorage.getItem("dormDineReservations") || "[]"
-      );
-      const updated = stored.filter((r) => r.id !== id);
-      localStorage.setItem("dormDineReservations", JSON.stringify(updated));
-      window.dispatchEvent(new Event("dormDineReservationsChange"));
-      if (selected?.id === id) {
-        const next = updated.find((r) => r.status === "active") ?? updated[updated.length - 1] ?? null;
-        setSelectedId(next ? next.id : null);
+      const res = await fetch(`/api/reservations/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (res.status === 401) {
+        router.replace("/login?next=%2Fmy-reservations");
+        return;
       }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        setActionError(errBody.error || "Failed to cancel reservation.");
+        return;
+      }
+      if (selectedId === id) {
+        setShowQR(false);
+        setSelectedId(null);
+        setVerifiedQrReservation(null);
+      }
+      await loadReservations(student.studentId);
     } catch {
-      // ignore
+      setActionError("Network error while cancelling reservation.");
     }
   }
 
-  if (!mounted) return null;
+  if (checkingAuth || loading || !student) {
+    return (
+      <div style={{ minHeight: "100dvh", display: "flex", flexDirection: "column" }}>
+        <Navbar />
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <Loader2 size={32} color="#818cf8" style={{ animation: "spin 1s linear infinite" }} />
+        </div>
+      </div>
+    );
+  }
 
   const displayed = tab === "active" ? activeReservations : reservations;
 
@@ -227,7 +313,8 @@ export default function MyReservationsPage() {
                 </span>
               )}
             </div>
-            <p style={{ color: "rgba(255,255,255,0.4)", fontSize: "0.875rem", marginTop: "0.35rem" }}>
+            <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "0.875rem", marginTop: "0.35rem" }}>
+              {student.studentName} ({student.studentId}) &nbsp;·&nbsp;{" "}
               {activeReservations.length > 0
                 ? `${activeReservations.length} active · ${reservations.length} total`
                 : reservations.length > 0
@@ -246,6 +333,23 @@ export default function MyReservationsPage() {
             New Reservation
           </Link>
         </div>
+
+        {actionError && (
+          <div
+            role="alert"
+            style={{
+              padding: "0.75rem 1rem",
+              borderRadius: "0.75rem",
+              background: "rgba(244,63,94,0.15)",
+              border: "1px solid rgba(244,63,94,0.3)",
+              color: "#fda4af",
+              fontSize: "0.875rem",
+              marginBottom: "1rem",
+            }}
+          >
+            {actionError}
+          </div>
+        )}
 
         {/* ── Tabs ── */}
         {reservations.length > 0 && (
@@ -298,7 +402,6 @@ export default function MyReservationsPage() {
           >
             {tab === "active" && reservations.length > 0 ? (
               <>
-                {/* Has past reservations but none active */}
                 <div
                   style={{
                     width: 80,
@@ -318,7 +421,7 @@ export default function MyReservationsPage() {
                     No active reservations
                   </p>
                   <p style={{ color: "rgba(255,255,255,0.4)", fontSize: "0.875rem", marginTop: "0.4rem" }}>
-                    All your reservations have been completed.
+                    All your reservations have been completed or cancelled.
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", justifyContent: "center" }}>
@@ -337,7 +440,6 @@ export default function MyReservationsPage() {
               </>
             ) : (
               <>
-                {/* Completely empty */}
                 <div
                   style={{
                     width: 96,
@@ -396,16 +498,12 @@ export default function MyReservationsPage() {
                     id={`reservation-item-${res.id}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
-                      setSelectedId(res.id);
-                      setShowQR(true);
-                    }}
+                    onClick={() => void handleOpenQR(res)}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        setSelectedId(res.id);
-                        setShowQR(true);
+                        void handleOpenQR(res);
                       }
                     }}
                     style={{
@@ -439,7 +537,7 @@ export default function MyReservationsPage() {
                         justifyContent: "center",
                         fontSize: "1.25rem",
                         flexShrink: 0,
-                        opacity: isCheckedIn ? 0.6 : 1,
+                        opacity: isCheckedIn || isCancelled ? 0.6 : 1,
                       }}
                     >
                       {MEAL_EMOJI[res.meal]}
@@ -486,15 +584,13 @@ export default function MyReservationsPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setSelectedId(res.id);
-                          setShowQR(true);
+                          void handleOpenQR(res);
                         }}
                         onKeyDown={(e) => {
                           e.stopPropagation();
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
-                            setSelectedId(res.id);
-                            setShowQR(true);
+                            void handleOpenQR(res);
                           }
                         }}
                         aria-label="Show QR code"
@@ -515,38 +611,40 @@ export default function MyReservationsPage() {
                       >
                         <QrCode size={14} />
                       </button>
-                      <button
-                        id={`remove-reservation-${res.id}`}
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removeReservation(res.id);
-                        }}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            removeReservation(res.id);
-                          }
-                        }}
-                        aria-label="Remove reservation"
-                        title="Remove"
-                        style={{
-                          background: "rgba(244,63,94,0.1)",
-                          border: "1px solid rgba(244,63,94,0.22)",
-                          borderRadius: "0.5rem",
-                          width: 30,
-                          height: 30,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: "pointer",
-                          color: "#fda4af",
-                          transition: "background 0.15s ease",
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                      {!isCancelled && !isCheckedIn && (
+                        <button
+                          id={`remove-reservation-${res.id}`}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void removeReservation(res.id);
+                          }}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void removeReservation(res.id);
+                            }
+                          }}
+                          aria-label="Cancel reservation"
+                          title="Cancel reservation"
+                          style={{
+                            background: "rgba(244,63,94,0.1)",
+                            border: "1px solid rgba(244,63,94,0.22)",
+                            borderRadius: "0.5rem",
+                            width: 30,
+                            height: 30,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                            color: "#fda4af",
+                            transition: "background 0.15s ease",
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
                       <ChevronRight size={15} color="rgba(255,255,255,0.2)" />
                     </div>
                   </div>

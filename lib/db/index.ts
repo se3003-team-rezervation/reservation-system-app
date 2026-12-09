@@ -303,6 +303,16 @@ export async function pgGetReservations(): Promise<Reservation[]> {
   return res.rows.map(mapRowToReservation);
 }
 
+export async function pgGetReservationsByStudent(studentId: string): Promise<Reservation[]> {
+  await initPostgresSchema();
+  const pool = getPgPool();
+  const res = await pool.query<ReservationRow>(
+    "SELECT * FROM reservations WHERE student_id = $1 ORDER BY created_at DESC",
+    [studentId]
+  );
+  return res.rows.map(mapRowToReservation);
+}
+
 export async function pgGetReservationById(id: string): Promise<Reservation | null> {
   await initPostgresSchema();
   const pool = getPgPool();
@@ -344,7 +354,26 @@ export async function pgCreateReservationTx(params: {
   try {
     await client.query("BEGIN");
 
-    // 1. Lock the target time_slot row exclusively
+    // 1. Read slot meal first so we can acquire the student+meal+date advisory lock
+    //    in strict global order (advisory lock -> time_slots FOR UPDATE) to prevent
+    //    deadlocks and serialize concurrent same-student requests across different slots.
+    const slotMealRes = await client.query<{ meal: string }>(
+      "SELECT meal FROM time_slots WHERE id = $1",
+      [params.slotId]
+    );
+
+    if (slotMealRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { success: false, error: "Slot not found", status: 404 };
+    }
+
+    const today = new Date().toISOString().split("T")[0];
+    const studentMealLockKey = `${params.studentId}:${slotMealRes.rows[0].meal}:${today}`;
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      studentMealLockKey,
+    ]);
+
+    // 2. Lock the target time_slot row exclusively
     const slotRes = await client.query<SlotRow>(
       "SELECT * FROM time_slots WHERE id = $1 FOR UPDATE",
       [params.slotId]
@@ -367,8 +396,7 @@ export async function pgCreateReservationTx(params: {
       return { success: false, error: "Slot is full", status: 409 };
     }
 
-    // 2. Check if student already has an active reservation for this meal on the same day
-    const today = new Date().toISOString().split("T")[0];
+    // 3. Check if student already has an active reservation for this meal on the same day
     const existingRes = await client.query(
       `SELECT id FROM reservations
        WHERE student_id = $1 AND meal = $2 AND date = $3 AND status = 'active'
@@ -435,8 +463,12 @@ export async function pgCreateReservationTx(params: {
 /**
  * Cancels a reservation inside an atomic PostgreSQL TRANSACTION with quota release.
  * Re-opens the capacity spot immediately for other students.
+ * Enforces ownerStudentId check when provided.
  */
-export async function pgCancelReservationTx(id: string): Promise<TxResult<Reservation>> {
+export async function pgCancelReservationTx(
+  id: string,
+  ownerStudentId?: string
+): Promise<TxResult<Reservation>> {
   await initPostgresSchema();
   const pool = getPgPool();
   const client = await pool.connect();
@@ -460,6 +492,15 @@ export async function pgCancelReservationTx(id: string): Promise<TxResult<Reserv
     }
 
     const reservation = mapRowToReservation(resQuery.rows[0]);
+
+    if (ownerStudentId && reservation.studentId !== ownerStudentId) {
+      await client.query("ROLLBACK");
+      return {
+        success: false,
+        error: "Forbidden: you do not own this reservation",
+        status: 403,
+      };
+    }
 
     if (reservation.status === "cancelled") {
       await client.query("ROLLBACK");
