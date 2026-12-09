@@ -82,39 +82,46 @@ export async function PATCH(
     updates.date = body.date.trim();
   }
 
-  if (isPostgresConfigured()) {
-    const result = await pgUpdateMenuItem(id, updates);
-    if (!result.success) {
-      return Response.json({ error: result.error }, { status: result.status });
+  try {
+    if (isPostgresConfigured()) {
+      const result = await pgUpdateMenuItem(id, updates);
+      if (!result.success) {
+        return Response.json({ error: result.error }, { status: result.status });
+      }
+      return Response.json(result.data);
     }
-    return Response.json(result.data);
+
+    return await withSlotLock(`menu:${id}`, async () => {
+      const db = await getDb();
+      const item = (db.menuItems ?? []).find((m) => m.id === id);
+      if (!item) {
+        return Response.json({ error: "Menu item not found" }, { status: 404 });
+      }
+
+      if (updates.quota !== undefined && updates.quota < item.reserved) {
+        return Response.json(
+          {
+            error: `Portion quota cannot be lower than already reserved portions (${item.reserved})`,
+          },
+          { status: 400 }
+        );
+      }
+
+      if (updates.name !== undefined) item.name = updates.name;
+      if (updates.quota !== undefined) item.quota = updates.quota;
+      if (updates.available !== undefined) item.available = updates.available;
+      if (updates.meal !== undefined) item.meal = updates.meal;
+      if (updates.date !== undefined) item.date = updates.date;
+
+      await saveDb();
+      return Response.json(item);
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to update menu item";
+    console.error("[PATCH /api/menu/[id]] Error:", err);
+    return Response.json({ error: message }, { status: 500 });
   }
-
-  return await withSlotLock(`menu:${id}`, async () => {
-    const db = await getDb();
-    const item = db.menuItems.find((m) => m.id === id);
-    if (!item) {
-      return Response.json({ error: "Menu item not found" }, { status: 404 });
-    }
-
-    if (updates.quota !== undefined && updates.quota < item.reserved) {
-      return Response.json(
-        {
-          error: `Portion quota cannot be lower than already reserved portions (${item.reserved})`,
-        },
-        { status: 400 }
-      );
-    }
-
-    if (updates.name !== undefined) item.name = updates.name;
-    if (updates.quota !== undefined) item.quota = updates.quota;
-    if (updates.available !== undefined) item.available = updates.available;
-    if (updates.meal !== undefined) item.meal = updates.meal;
-    if (updates.date !== undefined) item.date = updates.date;
-
-    await saveDb();
-    return Response.json(item);
-  });
 }
 
 export async function DELETE(
@@ -134,22 +141,29 @@ export async function DELETE(
 
   const { id } = await params;
 
-  if (isPostgresConfigured()) {
-    const removed = await pgDeleteMenuItem(id);
-    if (!removed) {
-      return Response.json({ error: "Menu item not found" }, { status: 404 });
+  try {
+    if (isPostgresConfigured()) {
+      const removed = await pgDeleteMenuItem(id);
+      if (!removed) {
+        return Response.json({ error: "Menu item not found" }, { status: 404 });
+      }
+      return Response.json({ success: true, removed });
     }
-    return Response.json({ success: true, removed });
-  }
 
-  return await withSlotLock(`menu:${id}`, async () => {
-    const db = await getDb();
-    const index = db.menuItems.findIndex((m) => m.id === id);
-    if (index === -1) {
-      return Response.json({ error: "Menu item not found" }, { status: 404 });
-    }
-    const removed = db.menuItems.splice(index, 1)[0];
-    await saveDb();
-    return Response.json({ success: true, removed });
-  });
+    return await withSlotLock(`menu:${id}`, async () => {
+      const db = await getDb();
+      const index = (db.menuItems ?? []).findIndex((m) => m.id === id);
+      if (index === -1) {
+        return Response.json({ error: "Menu item not found" }, { status: 404 });
+      }
+      const removed = db.menuItems.splice(index, 1)[0];
+      await saveDb();
+      return Response.json({ success: true, removed });
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to delete menu item";
+    console.error("[DELETE /api/menu/[id]] Error:", err);
+    return Response.json({ error: message }, { status: 500 });
+  }
 }

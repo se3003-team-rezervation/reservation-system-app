@@ -128,4 +128,34 @@ test("Staff Menu Management API (/api/menu & /api/menu/[id])", async (t) => {
     );
     assert.equal(delRes.status, 200);
   });
+
+  await t.test("recovers cleanly when global store cache lacks menuItems (legacy HMR state)", async () => {
+    await resetDb();
+    // Simulate a legacy in-memory singleton cached before menuItems existed
+    delete globalThis.__dormDineDb.menuItems;
+
+    const addRes = await createMenuItem(
+      new Request("http://localhost/api/menu", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: STAFF_COOKIE },
+        body: JSON.stringify({
+          meal: "breakfast",
+          date: "2026-12-09",
+          name: "grilled chicken",
+          quota: 84,
+        }),
+      })
+    );
+    assert.equal(addRes.status, 201);
+    const created = await addRes.json();
+    assert.equal(created.name, "grilled chicken");
+    assert.equal(created.quota, 84);
+
+    const listRes = await getMenu(
+      new Request("http://localhost/api/menu?meal=breakfast&date=2026-12-09")
+    );
+    assert.equal(listRes.status, 200);
+    const list = await listRes.json();
+    assert.equal(list.some((m) => m.id === created.id && m.name === "grilled chicken"), true);
+  });
 });

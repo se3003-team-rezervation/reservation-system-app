@@ -10,9 +10,12 @@ import {
 
 const { Pool } = pg;
 
+const CURRENT_SCHEMA_VERSION = 2;
+
 type GlobalWithPg = typeof globalThis & {
   __dormDinePgPool?: pg.Pool;
   __dormDinePgInitPromise?: Promise<void>;
+  __dormDinePgSchemaVersion?: number;
 };
 
 const g = globalThis as GlobalWithPg;
@@ -142,10 +145,14 @@ function mapRowToReservation(row: ReservationRow): Reservation {
 }
 
 export async function initPostgresSchema(): Promise<void> {
-  if (g.__dormDinePgInitPromise) {
+  if (
+    g.__dormDinePgInitPromise &&
+    g.__dormDinePgSchemaVersion === CURRENT_SCHEMA_VERSION
+  ) {
     return g.__dormDinePgInitPromise;
   }
 
+  g.__dormDinePgSchemaVersion = CURRENT_SCHEMA_VERSION;
   g.__dormDinePgInitPromise = (async () => {
     const pool = getPgPool();
 

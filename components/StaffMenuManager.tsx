@@ -21,6 +21,39 @@ function todayString(): string {
   return new Date().toISOString().split("T")[0];
 }
 
+async function parseApiResponse<T>(
+  res: Response,
+  fallbackMessage: string
+): Promise<{ ok: boolean; data: T | null; error?: string }> {
+  const rawText = await res.text();
+  let parsed: unknown = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (res.ok) {
+    return { ok: true, data: parsed as T };
+  }
+
+  const serverError =
+    parsed &&
+    typeof parsed === "object" &&
+    "error" in parsed &&
+    typeof (parsed as { error?: unknown }).error === "string"
+      ? (parsed as { error: string }).error
+      : null;
+
+  const errorMessage = serverError
+    ? `${serverError} (HTTP ${res.status})`
+    : `${fallbackMessage} (HTTP ${res.status})`;
+
+  return { ok: false, data: null, error: errorMessage };
+}
+
 export default function StaffMenuManager() {
   const [selectedDate, setSelectedDate] = useState<string>(todayString);
   const [items, setItems] = useState<MenuItem[]>([]);
@@ -50,10 +83,15 @@ export default function StaffMenuManager() {
       setLoading(true);
       try {
         const res = await fetch(`/api/menu?all=true&date=${encodeURIComponent(date)}`);
-        if (res.ok) {
-          const data: MenuItem[] = await res.json();
-          applyMenuData(data);
+        const parsed = await parseApiResponse<MenuItem[]>(res, "Failed to load menu items");
+        if (parsed.ok && Array.isArray(parsed.data)) {
+          applyMenuData(parsed.data);
+        } else if (parsed.error) {
+          setFeedback({ text: parsed.error, error: true });
         }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Could not reach server";
+        setFeedback({ text: `Network error loading menu: ${detail}`, error: true });
       } finally {
         setLoading(false);
       }
@@ -64,10 +102,19 @@ export default function StaffMenuManager() {
   useEffect(() => {
     let active = true;
     fetch(`/api/menu?all=true&date=${encodeURIComponent(selectedDate)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: MenuItem[] | null) => {
-        if (!active || !data) return;
-        applyMenuData(data);
+      .then((res) => parseApiResponse<MenuItem[]>(res, "Failed to load menu items"))
+      .then((parsed) => {
+        if (!active) return;
+        if (parsed.ok && Array.isArray(parsed.data)) {
+          applyMenuData(parsed.data);
+        } else if (parsed.error) {
+          setFeedback({ text: parsed.error, error: true });
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        const detail = err instanceof Error ? err.message : "Could not reach server";
+        setFeedback({ text: `Network error loading menu: ${detail}`, error: true });
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -97,17 +144,18 @@ export default function StaffMenuManager() {
           available: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setFeedback({ text: data.error || "Failed to add dish.", error: true });
+      const parsed = await parseApiResponse<MenuItem>(res, "Failed to add dish");
+      if (!parsed.ok || !parsed.data) {
+        setFeedback({ text: parsed.error || "Failed to add dish.", error: true });
       } else {
         setNewName("");
         setNewQuota(40);
-        setFeedback({ text: `Added "${data.name}" for ${MEAL_LABEL[newMeal]} (${selectedDate}).` });
+        setFeedback({ text: `Added "${parsed.data.name}" for ${MEAL_LABEL[newMeal]} (${selectedDate}).` });
         await fetchMenu(selectedDate);
       }
-    } catch {
-      setFeedback({ text: "Network error adding dish.", error: true });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Could not reach server";
+      setFeedback({ text: `Network error adding dish: ${detail}`, error: true });
     } finally {
       setSaving(false);
     }
@@ -127,15 +175,16 @@ export default function StaffMenuManager() {
           quota: Number(draft.quota),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setFeedback({ text: data.error || "Failed to update dish.", error: true });
+      const parsed = await parseApiResponse<MenuItem>(res, "Failed to update dish");
+      if (!parsed.ok || !parsed.data) {
+        setFeedback({ text: parsed.error || "Failed to update dish.", error: true });
       } else {
-        setFeedback({ text: `Updated "${data.name}" (quota: ${data.quota}).` });
+        setFeedback({ text: `Updated "${parsed.data.name}" (quota: ${parsed.data.quota}).` });
         await fetchMenu(selectedDate);
       }
-    } catch {
-      setFeedback({ text: "Network error updating dish.", error: true });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Could not reach server";
+      setFeedback({ text: `Network error updating dish: ${detail}`, error: true });
     } finally {
       setSaving(false);
     }
@@ -150,17 +199,18 @@ export default function StaffMenuManager() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ available: !item.available }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setFeedback({ text: data.error || "Failed to update availability.", error: true });
+      const parsed = await parseApiResponse<MenuItem>(res, "Failed to update availability");
+      if (!parsed.ok || !parsed.data) {
+        setFeedback({ text: parsed.error || "Failed to update availability.", error: true });
       } else {
         setFeedback({
-          text: `"${data.name}" is now ${data.available ? "Open for Sale" : "Closed for Sale"}.`,
+          text: `"${parsed.data.name}" is now ${parsed.data.available ? "Open for Sale" : "Closed for Sale"}.`,
         });
         await fetchMenu(selectedDate);
       }
-    } catch {
-      setFeedback({ text: "Network error updating availability.", error: true });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Could not reach server";
+      setFeedback({ text: `Network error updating availability: ${detail}`, error: true });
     } finally {
       setSaving(false);
     }
@@ -173,15 +223,16 @@ export default function StaffMenuManager() {
       const res = await fetch(`/api/menu/${encodeURIComponent(item.id)}`, {
         method: "DELETE",
       });
-      if (res.ok) {
+      const parsed = await parseApiResponse<{ success: boolean }>(res, "Failed to delete dish");
+      if (parsed.ok) {
         setFeedback({ text: `Removed "${item.name}".` });
         await fetchMenu(selectedDate);
       } else {
-        const data = await res.json().catch(() => ({}));
-        setFeedback({ text: data.error || "Failed to delete dish.", error: true });
+        setFeedback({ text: parsed.error || "Failed to delete dish.", error: true });
       }
-    } catch {
-      setFeedback({ text: "Network error deleting dish.", error: true });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Could not reach server";
+      setFeedback({ text: `Network error deleting dish: ${detail}`, error: true });
     } finally {
       setSaving(false);
     }

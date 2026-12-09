@@ -14,43 +14,53 @@ const VALID_MEALS = new Set<Meal>(["breakfast", "lunch", "dinner"]);
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function GET(request: NextRequest) {
-  const url = new URL(request.url);
-  const mealParam = url.searchParams.get("meal");
-  const dateParam = url.searchParams.get("date");
-  const includeUnavailable = url.searchParams.get("all") === "true";
+  try {
+    const url = new URL(request.url);
+    const mealParam = url.searchParams.get("meal");
+    const dateParam = url.searchParams.get("date");
+    const includeUnavailable = url.searchParams.get("all") === "true";
 
-  if (mealParam && !VALID_MEALS.has(mealParam as Meal)) {
-    return Response.json({ error: "Invalid meal parameter" }, { status: 400 });
-  }
-  if (dateParam && !DATE_REGEX.test(dateParam)) {
-    return Response.json({ error: "Invalid date format (expected YYYY-MM-DD)" }, { status: 400 });
-  }
+    if (mealParam && !VALID_MEALS.has(mealParam as Meal)) {
+      return Response.json({ error: "Invalid meal parameter" }, { status: 400 });
+    }
+    if (dateParam && !DATE_REGEX.test(dateParam)) {
+      return Response.json(
+        { error: "Invalid date format (expected YYYY-MM-DD)" },
+        { status: 400 }
+      );
+    }
 
-  const meal = (mealParam as Meal | null) ?? undefined;
-  const date = dateParam || (includeUnavailable ? undefined : getTodayDateString());
+    const meal = (mealParam as Meal | null) ?? undefined;
+    const date = dateParam || (includeUnavailable ? undefined : getTodayDateString());
 
-  if (isPostgresConfigured()) {
-    const items = await pgGetMenuItems({
-      meal,
-      date,
-      includeUnavailable,
-    });
+    if (isPostgresConfigured()) {
+      const items = await pgGetMenuItems({
+        meal,
+        date,
+        includeUnavailable,
+      });
+      return Response.json(items);
+    }
+
+    const db = await getDb();
+    let items = Array.isArray(db.menuItems) ? db.menuItems : [];
+    if (meal) {
+      items = items.filter((m) => m.meal === meal);
+    }
+    if (date) {
+      items = items.filter((m) => m.date === date);
+    }
+    if (!includeUnavailable) {
+      items = items.filter((m) => m.available);
+    }
+
     return Response.json(items);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to load menu items";
+    console.error("[GET /api/menu] Error:", err);
+    return Response.json({ error: message }, { status: 500 });
   }
-
-  const db = await getDb();
-  let items = db.menuItems;
-  if (meal) {
-    items = items.filter((m) => m.meal === meal);
-  }
-  if (date) {
-    items = items.filter((m) => m.date === date);
-  }
-  if (!includeUnavailable) {
-    items = items.filter((m) => m.available);
-  }
-
-  return Response.json(items);
 }
 
 export async function POST(request: NextRequest) {
@@ -88,16 +98,25 @@ export async function POST(request: NextRequest) {
   const available = typeof body.available === "boolean" ? body.available : true;
 
   if (!VALID_MEALS.has(meal as Meal)) {
-    return Response.json({ error: "Invalid meal (must be breakfast, lunch, or dinner)" }, { status: 400 });
+    return Response.json(
+      { error: "Invalid meal (must be breakfast, lunch, or dinner)" },
+      { status: 400 }
+    );
   }
   if (!DATE_REGEX.test(date)) {
-    return Response.json({ error: "Invalid date format (expected YYYY-MM-DD)" }, { status: 400 });
+    return Response.json(
+      { error: "Invalid date format (expected YYYY-MM-DD)" },
+      { status: 400 }
+    );
   }
   if (!name) {
     return Response.json({ error: "Dish name is required" }, { status: 400 });
   }
   if (!Number.isInteger(quota) || quota <= 0) {
-    return Response.json({ error: "Portion quota must be a positive integer" }, { status: 400 });
+    return Response.json(
+      { error: "Portion quota must be a positive integer" },
+      { status: 400 }
+    );
   }
 
   const newItem: MenuItem = {
@@ -110,13 +129,23 @@ export async function POST(request: NextRequest) {
     available,
   };
 
-  if (isPostgresConfigured()) {
-    const created = await pgCreateMenuItem(newItem);
-    return Response.json(created, { status: 201 });
-  }
+  try {
+    if (isPostgresConfigured()) {
+      const created = await pgCreateMenuItem(newItem);
+      return Response.json(created, { status: 201 });
+    }
 
-  const db = await getDb();
-  db.menuItems.push(newItem);
-  await saveDb();
-  return Response.json(newItem, { status: 201 });
+    const db = await getDb();
+    if (!Array.isArray(db.menuItems)) {
+      db.menuItems = [];
+    }
+    db.menuItems.push(newItem);
+    await saveDb();
+    return Response.json(newItem, { status: 201 });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to save menu item";
+    console.error("[POST /api/menu] Error:", err);
+    return Response.json({ error: message }, { status: 500 });
+  }
 }

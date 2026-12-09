@@ -103,13 +103,16 @@ async function loadFromDisk(): Promise<DbState> {
     const raw = await fs.readFile(/*turbopackIgnore: true*/ file, "utf8");
     const parsed: unknown = JSON.parse(raw);
     if (isValidState(parsed)) {
-      return {
+      const hasMenuItems = Array.isArray(parsed.menuItems);
+      const normalized: DbState = {
         slots: parsed.slots,
         reservations: parsed.reservations,
-        menuItems: Array.isArray(parsed.menuItems)
-          ? parsed.menuItems
-          : createSeedMenuItems(),
+        menuItems: hasMenuItems ? parsed.menuItems! : createSeedMenuItems(),
       };
+      if (!hasMenuItems) {
+        await writeToDisk(normalized);
+      }
+      return normalized;
     }
     console.warn(`[store] Invalid data in ${file}; re-seeding.`);
   } catch (err) {
@@ -143,7 +146,13 @@ export async function getDb(): Promise<DbState> {
     return { slots, reservations, menuItems };
   }
 
-  if (g.__dormDineDb) return g.__dormDineDb;
+  if (g.__dormDineDb) {
+    if (!Array.isArray(g.__dormDineDb.menuItems)) {
+      g.__dormDineDb.menuItems = createSeedMenuItems();
+      await writeToDisk(g.__dormDineDb);
+    }
+    return g.__dormDineDb;
+  }
   if (!g.__dormDineDbLoading) {
     g.__dormDineDbLoading = loadFromDisk().then((state) => {
       g.__dormDineDb = state;
